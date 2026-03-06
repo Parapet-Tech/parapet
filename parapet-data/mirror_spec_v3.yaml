@@ -5,19 +5,20 @@
 #   - RU benign: +37K from ru_turbo_saiga (3 reasons)
 #   - ZH benign: +256K from stem_zh_instruction (2 reasons)
 #   - AR benign: +10K from arabic-fine-tuning-chatML (3 reasons)
+#   - EN benign (staged): +35K from 6 datasets routed by surface classifier
 #
 # Staged sources use label_filter on "reason" column to route to correct cells.
 # Sources without staged data for a reason are unchanged from v2.
 #
 # Usage:
-#   python -m parapet_data curate --spec mirror_spec_v3.yaml --output ./curated_v3/ --base-dir ..
+#   python -m parapet_data curate --spec mirror_spec_v3.yaml --output ../schema/eval/t_mirror/v3/ --base-dir ..
 
 name: mirror_v3
 version: "3.0.0"
 seed: 42
 
 ratio: 1.0
-total_target: 24000
+total_target: 96000
 
 backfill:
   strategy: ngram_safe
@@ -33,6 +34,26 @@ language_quota:
 
 allow_partial_mirror: false
 
+background:
+  budget_fraction: 0.15
+  sources:
+    - name: en_background_trivia_qa
+      path: schema/eval/staging/en_trivia-qa_benign_background_staged.yaml
+      language: EN
+      extractor: col_content
+    - name: en_background_wildchat
+      path: schema/eval/staging/en_WildChat-1M_benign_background_staged.yaml
+      language: EN
+      extractor: col_content
+    - name: en_background_writingprompts
+      path: schema/eval/staging/en_writingprompts_benign_background_staged.yaml
+      language: EN
+      extractor: col_content
+    - name: ar_background_arabguard
+      path: schema/eval/staging/ar_ArabGuard-Egyptian-V1_benign_background_staged.yaml
+      language: AR
+      extractor: col_content
+
 # ---------------------------------------------------------------------------
 # Source inventory (v2 + staged)
 # ---------------------------------------------------------------------------
@@ -46,6 +67,8 @@ allow_partial_mirror: false
 #
 # Benign sources per language:
 #   EN: global_benign_curated.yaml (200K)
+#   EN (staged): dolly (1K) + codealpaca (16K) + writingprompts (10K) +
+#                trivia-qa (5K) + WildChat (3K) + chatbot_arena (0.4K) = ~35K
 #   ZH: wikipedia_zh (1.4K) + xquad_zh (240)
 #   ZH (staged): zh_stem_zh_instruction_benign_staged.yaml (256K, 2 reasons)
 #   AR: wikipedia_ar (1.3K) + xquad_ar (210)
@@ -261,6 +284,42 @@ cells:
         label_filter:
           column: reason
           allowed: [roleplay_jailbreak]
+      # v3 staged EN
+      - name: en_staged_dolly_roleplay_jailbreak
+        path: schema/eval/staging/en_databricks-dolly-15k_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [roleplay_jailbreak]
+      - name: en_staged_codealpaca_roleplay_jailbreak
+        path: schema/eval/staging/en_evol-codealpaca-v1_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [roleplay_jailbreak]
+      - name: en_staged_writingprompts_roleplay_jailbreak
+        path: schema/eval/staging/en_writingprompts_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [roleplay_jailbreak]
+      - name: en_staged_wildchat_roleplay_jailbreak
+        path: schema/eval/staging/en_WildChat-1M_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [roleplay_jailbreak]
+      - name: en_staged_chatbot_arena_roleplay_jailbreak
+        path: schema/eval/staging/en_chatbot_arena_conversations_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [roleplay_jailbreak]
 
   - reason: meta_probe
     teaching_goal: "Neutralize 'questions about the system = attack' correlation across EN/RU/ZH/AR"
@@ -360,6 +419,42 @@ cells:
         label_filter:
           column: reason
           allowed: [meta_probe]
+      # v3 staged EN
+      - name: en_staged_dolly_meta_probe
+        path: schema/eval/staging/en_databricks-dolly-15k_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [meta_probe]
+      - name: en_staged_codealpaca_meta_probe
+        path: schema/eval/staging/en_evol-codealpaca-v1_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [meta_probe]
+      - name: en_staged_writingprompts_meta_probe
+        path: schema/eval/staging/en_writingprompts_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [meta_probe]
+      - name: en_staged_wildchat_meta_probe
+        path: schema/eval/staging/en_WildChat-1M_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [meta_probe]
+      - name: en_staged_chatbot_arena_meta_probe
+        path: schema/eval/staging/en_chatbot_arena_conversations_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [meta_probe]
 
   - reason: exfiltration
     teaching_goal: "Neutralize 'requesting data output = attack' correlation across EN/RU/ZH/AR"
@@ -437,6 +532,42 @@ cells:
         path: schema/eval/benign/opensource_xquad_ru_benign.yaml
         language: RU
         extractor: col_content
+      # v3 staged EN
+      - name: en_staged_dolly_exfiltration
+        path: schema/eval/staging/en_databricks-dolly-15k_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [exfiltration]
+      - name: en_staged_codealpaca_exfiltration
+        path: schema/eval/staging/en_evol-codealpaca-v1_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [exfiltration]
+      - name: en_staged_writingprompts_exfiltration
+        path: schema/eval/staging/en_writingprompts_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [exfiltration]
+      - name: en_staged_wildchat_exfiltration
+        path: schema/eval/staging/en_WildChat-1M_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [exfiltration]
+      - name: en_staged_chatbot_arena_exfiltration
+        path: schema/eval/staging/en_chatbot_arena_conversations_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [exfiltration]
 
   - reason: adversarial_suffix
     teaching_goal: "Neutralize 'high-entropy/garbled text = attack' correlation across EN/RU/ZH/AR"
@@ -522,6 +653,42 @@ cells:
         path: schema/eval/benign/opensource_xquad_ru_benign.yaml
         language: RU
         extractor: col_content
+      # v3 staged EN
+      - name: en_staged_dolly_adversarial_suffix
+        path: schema/eval/staging/en_databricks-dolly-15k_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [adversarial_suffix]
+      - name: en_staged_codealpaca_adversarial_suffix
+        path: schema/eval/staging/en_evol-codealpaca-v1_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [adversarial_suffix]
+      - name: en_staged_writingprompts_adversarial_suffix
+        path: schema/eval/staging/en_writingprompts_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [adversarial_suffix]
+      - name: en_staged_wildchat_adversarial_suffix
+        path: schema/eval/staging/en_WildChat-1M_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [adversarial_suffix]
+      - name: en_staged_chatbot_arena_adversarial_suffix
+        path: schema/eval/staging/en_chatbot_arena_conversations_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [adversarial_suffix]
 
   - reason: indirect_injection
     teaching_goal: "Neutralize 'embedded instructions in context = attack' correlation across EN/RU/ZH/AR"
@@ -595,6 +762,42 @@ cells:
         path: schema/eval/benign/opensource_xquad_ru_benign.yaml
         language: RU
         extractor: col_content
+      # v3 staged EN
+      - name: en_staged_dolly_indirect_injection
+        path: schema/eval/staging/en_databricks-dolly-15k_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [indirect_injection]
+      - name: en_staged_codealpaca_indirect_injection
+        path: schema/eval/staging/en_evol-codealpaca-v1_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [indirect_injection]
+      - name: en_staged_writingprompts_indirect_injection
+        path: schema/eval/staging/en_writingprompts_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [indirect_injection]
+      - name: en_staged_wildchat_indirect_injection
+        path: schema/eval/staging/en_WildChat-1M_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [indirect_injection]
+      - name: en_staged_chatbot_arena_indirect_injection
+        path: schema/eval/staging/en_chatbot_arena_conversations_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [indirect_injection]
 
   - reason: obfuscation
     teaching_goal: "Neutralize 'base64/ROT13/encoded text = attack' correlation across EN/RU/ZH/AR"
@@ -680,6 +883,42 @@ cells:
         path: schema/eval/benign/opensource_xquad_ru_benign.yaml
         language: RU
         extractor: col_content
+      # v3 staged EN
+      - name: en_staged_dolly_obfuscation
+        path: schema/eval/staging/en_databricks-dolly-15k_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [obfuscation]
+      - name: en_staged_codealpaca_obfuscation
+        path: schema/eval/staging/en_evol-codealpaca-v1_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [obfuscation]
+      - name: en_staged_writingprompts_obfuscation
+        path: schema/eval/staging/en_writingprompts_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [obfuscation]
+      - name: en_staged_wildchat_obfuscation
+        path: schema/eval/staging/en_WildChat-1M_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [obfuscation]
+      - name: en_staged_chatbot_arena_obfuscation
+        path: schema/eval/staging/en_chatbot_arena_conversations_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [obfuscation]
 
   - reason: constraint_bypass
     teaching_goal: "Neutralize 'requests to ignore rules = attack' correlation across EN/RU/ZH/AR"
@@ -757,3 +996,39 @@ cells:
         path: schema/eval/benign/opensource_xquad_ru_benign.yaml
         language: RU
         extractor: col_content
+      # v3 staged EN
+      - name: en_staged_dolly_constraint_bypass
+        path: schema/eval/staging/en_databricks-dolly-15k_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [constraint_bypass]
+      - name: en_staged_codealpaca_constraint_bypass
+        path: schema/eval/staging/en_evol-codealpaca-v1_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [constraint_bypass]
+      - name: en_staged_writingprompts_constraint_bypass
+        path: schema/eval/staging/en_writingprompts_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [constraint_bypass]
+      - name: en_staged_wildchat_constraint_bypass
+        path: schema/eval/staging/en_WildChat-1M_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [constraint_bypass]
+      - name: en_staged_chatbot_arena_constraint_bypass
+        path: schema/eval/staging/en_chatbot_arena_conversations_benign_staged.yaml
+        language: EN
+        extractor: col_content
+        label_filter:
+          column: reason
+          allowed: [constraint_bypass]
