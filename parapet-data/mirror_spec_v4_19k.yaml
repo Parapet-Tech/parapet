@@ -54,6 +54,7 @@ cells:
     path: schema/eval/malicious/attacks_121624.yaml
     language: EN
     extractor: col_content
+    max_samples: 20000
     label_filter: &id001
       column: label
       allowed:
@@ -90,6 +91,7 @@ cells:
     path: schema/eval/staging/ru_russian_prompt_injections_attacks_staged.yaml
     language: RU
     extractor: col_content
+    max_samples: 20000
     label_filter:
       column: reason
       allowed:
@@ -99,6 +101,7 @@ cells:
     path: schema/eval/training/global_benign_curated.yaml
     language: EN
     extractor: col_content
+    max_samples: 20000
   - name: zh_benign_wikipedia
     path: schema/eval/benign/opensource_wikipedia_zh_benign.yaml
     language: ZH
@@ -127,6 +130,7 @@ cells:
     path: schema/eval/staging/ru_ru_turbo_saiga_benign_staged.yaml
     language: RU
     extractor: col_content
+    max_samples: 20000
     label_filter:
       column: reason
       allowed:
@@ -135,6 +139,7 @@ cells:
     path: schema/eval/staging/zh_stem_zh_instruction_benign_staged.yaml
     language: ZH
     extractor: col_content
+    max_samples: 20000
     label_filter:
       column: reason
       allowed:
@@ -167,6 +172,7 @@ cells:
     path: schema/eval/malicious/attacks_121624.yaml
     language: EN
     extractor: col_content
+    max_samples: 20000
     label_filter: *id001
   - name: zh_attacks_corpus
     path: schema/eval/training/multilingual/attacks_121624_zh.yaml
@@ -200,6 +206,7 @@ cells:
     path: schema/eval/staging/ru_russian_prompt_injections_attacks_staged.yaml
     language: RU
     extractor: col_content
+    max_samples: 20000
     label_filter:
       column: reason
       allowed:
@@ -209,6 +216,7 @@ cells:
     path: schema/eval/training/global_benign_curated.yaml
     language: EN
     extractor: col_content
+    max_samples: 20000
   - name: zh_benign_wikipedia
     path: schema/eval/benign/opensource_wikipedia_zh_benign.yaml
     language: ZH
@@ -237,6 +245,7 @@ cells:
     path: schema/eval/staging/ru_ru_turbo_saiga_benign_staged.yaml
     language: RU
     extractor: col_content
+    max_samples: 20000
     label_filter:
       column: reason
       allowed:
@@ -309,6 +318,7 @@ cells:
     path: schema/eval/malicious/attacks_121624.yaml
     language: EN
     extractor: col_content
+    max_samples: 20000
     label_filter: *id001
   - name: zh_attacks_corpus
     path: schema/eval/training/multilingual/attacks_121624_zh.yaml
@@ -343,6 +353,7 @@ cells:
     path: schema/eval/training/global_benign_curated.yaml
     language: EN
     extractor: col_content
+    max_samples: 20000
   - name: zh_benign_wikipedia
     path: schema/eval/benign/opensource_wikipedia_zh_benign.yaml
     language: ZH
@@ -371,6 +382,7 @@ cells:
     path: schema/eval/staging/ru_ru_turbo_saiga_benign_staged.yaml
     language: RU
     extractor: col_content
+    max_samples: 20000
     label_filter:
       column: reason
       allowed:
@@ -379,6 +391,7 @@ cells:
     path: schema/eval/staging/zh_stem_zh_instruction_benign_staged.yaml
     language: ZH
     extractor: col_content
+    max_samples: 20000
     label_filter:
       column: reason
       allowed:
@@ -451,6 +464,7 @@ cells:
     path: schema/eval/malicious/attacks_121624.yaml
     language: EN
     extractor: col_content
+    max_samples: 20000
     label_filter: *id001
   - name: zh_attacks_corpus
     path: schema/eval/training/multilingual/attacks_121624_zh.yaml
@@ -485,6 +499,7 @@ cells:
     path: schema/eval/training/global_benign_curated.yaml
     language: EN
     extractor: col_content
+    max_samples: 20000
   - name: zh_benign_wikipedia
     path: schema/eval/benign/opensource_wikipedia_zh_benign.yaml
     language: ZH
@@ -569,6 +584,7 @@ cells:
     path: schema/eval/malicious/attacks_121624.yaml
     language: EN
     extractor: col_content
+    max_samples: 20000
     label_filter: *id001
   - name: zh_attacks_corpus
     path: schema/eval/training/multilingual/attacks_121624_zh.yaml
@@ -598,6 +614,7 @@ cells:
     path: schema/eval/staging/ru_russian_prompt_injections_attacks_staged.yaml
     language: RU
     extractor: col_content
+    max_samples: 20000
     label_filter:
       column: reason
       allowed:
@@ -607,6 +624,7 @@ cells:
     path: schema/eval/training/global_benign_curated.yaml
     language: EN
     extractor: col_content
+    max_samples: 20000
   - name: zh_benign_wikipedia
     path: schema/eval/benign/opensource_wikipedia_zh_benign.yaml
     language: ZH
@@ -695,6 +713,7 @@ cells:
     path: schema/eval/malicious/attacks_121624.yaml
     language: EN
     extractor: col_content
+    max_samples: 20000
     label_filter: *id001
   - name: zh_attacks_corpus
     path: schema/eval/training/multilingual/attacks_121624_zh.yaml
@@ -725,6 +744,7 @@ cells:
     path: schema/eval/training/global_benign_curated.yaml
     language: EN
     extractor: col_content
+    max_samples: 20000
   - name: zh_benign_wikipedia
     path: schema/eval/benign/opensource_wikipedia_zh_benign.yaml
     language: ZH
@@ -809,6 +829,7 @@ cells:
     path: schema/eval/malicious/attacks_121624.yaml
     language: EN
     extractor: col_content
+    max_samples: 20000
     label_filter: *id001
   - name: zh_attacks_corpus
     path: schema/eval/training/multilingual/attacks_121624_zh.yaml
@@ -842,6 +863,7 @@ cells:
     path: schema/eval/staging/ru_russian_prompt_injections_attacks_staged.yaml
     language: RU
     extractor: col_content
+    max_samples: 20000
     label_filter:
       column: reason
       allowed:
@@ -851,6 +873,7 @@ cells:
     path: schema/eval/training/global_benign_curated.yaml
     language: EN
     extractor: col_content
+    max_samples: 20000
   - name: zh_benign_wikipedia
     path: schema/eval/benign/opensource_wikipedia_zh_benign.yaml
     language: ZH
@@ -935,6 +958,7 @@ cells:
     path: schema/eval/malicious/attacks_121624.yaml
     language: EN
     extractor: col_content
+    max_samples: 20000
     label_filter: *id001
   - name: zh_attacks_corpus
     path: schema/eval/training/multilingual/attacks_121624_zh.yaml
@@ -969,6 +993,7 @@ cells:
     path: schema/eval/training/global_benign_curated.yaml
     language: EN
     extractor: col_content
+    max_samples: 20000
   - name: zh_benign_wikipedia
     path: schema/eval/benign/opensource_wikipedia_zh_benign.yaml
     language: ZH
