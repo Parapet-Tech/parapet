@@ -3152,11 +3152,6 @@ async fn s1_e14_loopback_http_redirect_unsupported_routes_and_non_post_methods_r
     // (b) Unsupported and non-canonical routes -> local refusal with 0 fake-server requests
     for (raw_path, expected_status, expected_code) in [
         (
-            "/v1/responses",
-            StatusCode::BAD_REQUEST,
-            "responses_effect_runtime_unsupported",
-        ),
-        (
             "/openai/v1/responses",
             StatusCode::NOT_IMPLEMENTED,
             "unsupported_wire_format",

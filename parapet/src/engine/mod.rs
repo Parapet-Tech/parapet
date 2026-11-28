@@ -858,10 +858,15 @@ impl EngineUpstreamClient {
             "processing request"
         );
 
-        // The optional effect runtime is bound to Chat Completions/Anthropic
-        // output shapes. Never reinterpret a Responses body through it.
+        // The CLI attaches a receipt envelope even in ordinary proxy mode.
+        // Only an executor binding or reserved effect run makes Responses
+        // incompatible: those support Chat Completions/Anthropic shapes only.
         #[cfg(not(windows))]
-        if responses_wire && self.envelope.is_some() {
+        if responses_wire
+            && self.envelope.as_ref().is_some_and(|envelope| {
+                envelope.executor_bound() || envelope.fixed_run_id().is_some()
+            })
+        {
             return Ok(responses_error_response(
                 adapter.as_ref(),
                 StatusCode::BAD_REQUEST,
@@ -965,8 +970,14 @@ impl EngineUpstreamClient {
             .assign_trust(&mut messages, &self.deps.config);
 
         // 2.5) Opt-in receipt capture before any L0 mutation (contract 50747a52, step 1).
+        // Responses has its own policy path and no receipt adapter; an ordinary
+        // CLI envelope must not capture or imply effect coverage for that wire.
         #[cfg(not(windows))]
-        let capture: Option<RequestCaptureV0> = match &self.envelope {
+        let capture: Option<RequestCaptureV0> = match self
+            .envelope
+            .as_ref()
+            .filter(|_| !responses_wire)
+        {
             Some(envelope) => {
                 if ctx.model.len() > 256 {
                     if let Some(t) = projected_tracker.as_deref_mut() {

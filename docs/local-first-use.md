@@ -253,6 +253,11 @@ Ordinary-mode Parapet also accepts exact `POST /v1/responses` and
 `POST /responses` requests. Non-streaming requests use the same upstream base
 and whole-message policy pipeline as Chat Completions.
 
+These routes are available through ordinary `parapet run` without an effect
+root. Responses requests use their dedicated policy pipeline and do not produce
+protected effect receipts. Runs with a file-effect runtime still refuse both
+routes with HTTP 400 `responses_effect_runtime_unsupported` before upstream I/O.
+
 Ordinary-mode Responses requests with `"stream": true` use the live HTTP SSE
 full-buffer path. Parapet reads the whole upstream stream before releasing any
 byte: nothing reaches the client until upstream EOF, stream validation,
@@ -299,6 +304,23 @@ the operator-credential R5 run has not yet been performed. Still open: the
 target-binding measurement for unmarked bearer requests (N-R4b2a-2), actual
 operator subscription validation, and observing stock OpenCode's WebSocket to
 HTTP SSE fallback.
+
+For a deterministic offline check of the Responses tool loop, run from the
+repository's Rust package directory:
+
+```bash
+cd parapet
+cargo test --locked -j 1 --test stock_openai_loopback_v0 responses_coding_tool_loop -- --test-threads=1
+```
+
+This starts the built CLI and a loopback fixture server with the shipped policy.
+It exercises both Responses aliases in JSON and SSE modes: a `read_file`
+proposal, a benign tool result and final answer, an injected tool result blocked
+by L1 with no upstream request, and a successful benign retry. It checks forwarded
+request content, streaming events, headers, and credential and injection non-echo
+in logs. The client and model are synthetic fixtures; this does not establish
+real OpenCode or subscription compatibility, agent task utility, or general
+injection detection coverage. No file tool is executed.
 
 Responses function-tool definitions are decoded into one scan-internal,
 untrusted System message per tool. The message contains a deterministic
