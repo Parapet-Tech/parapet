@@ -418,10 +418,14 @@ Before writing ANY fix, ask:
 - The GitHub CLI has its own credential, separate from the SSH key git
   pushes with. Every CLI command that creates or changes anything (pull
   requests, comments, releases, workflow dispatches) runs through
-  `scripts/publisher_gh.sh`. It reads one token from the clone's isolated
+  `scripts/publisher_gh.sh`. It runs only the CLI executable whose digest the
+  operator pinned for the clone, reads one token from the clone's isolated
   publisher profile, verifies that exact token is the publisher account, and
-  runs the command with that same token; it refuses merges, deployment
-  approvals, and credential, alias or extension commands. The pre-push hook
+  runs the command with that same token. It accepts a fixed set of commands:
+  no merges, deployment approvals, GraphQL, or credential, alias or extension
+  commands, and `api` only for reads and the listed settings requests. Keep
+  credentials for any other account out of the publisher's environment; the
+  launcher cannot protect against a process that can read them. The pre-push hook
   and `scripts/merge_pr_local.sh` also refuse when the ambient CLI login is
   not the publisher, and the Identity Guard workflow fails any pull request
   that a repository writer or organization member opens under another
