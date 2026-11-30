@@ -14,21 +14,33 @@ jobs:
   hygiene:
     runs-on: ubuntu-latest
     steps:
-      - name: Refuse repository-branch pull requests from a non-publisher account
-        # A pull request opened from a branch of this repository must come
-        # from the publisher account. Fork pull requests are exempt: they are
-        # external contributions and are squash-landed under the anonymous
-        # identity. This is the tripwire behind scripts/publisher_gh.sh.
+      - name: Refuse pull requests from a trusted account other than the publisher
+        # Anyone who can write to this repository (or is a member of its
+        # organization) opens pull requests only as the publisher account,
+        # whether the head is a repository branch or a personal fork.
+        # Genuine outside contributions from forks are allowed; they are
+        # squash-landed under the anonymous identity. Anything this step
+        # cannot classify is refused. This is a tripwire behind
+        # scripts/publisher_gh.sh: the pull request already exists by the
+        # time it runs.
         if: github.event_name == 'pull_request'
         env:
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
+          PR_ASSOCIATION: ${{ github.event.pull_request.author_association }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
-          if [ "$HEAD_REPO" = "$GITHUB_REPOSITORY" ] && [ "$PR_AUTHOR:$PR_AUTHOR_ID" != "parapet-worker:319884068" ]; then
-            echo "pull request was not opened by the publisher account" >&2
-            exit 1
+          refuse() { echo "pull request refused: $1" >&2; exit 1; }
+          if [ "$PR_AUTHOR:$PR_AUTHOR_ID" = "parapet-worker:319884068" ]; then
+            exit 0
           fi
+          [ -n "$HEAD_REPO" ] || refuse "head repository is missing"
+          [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ] || refuse "repository branch not opened by the publisher account"
+          case "$PR_ASSOCIATION" in
+            CONTRIBUTOR|FIRST_TIME_CONTRIBUTOR|FIRST_TIMER|NONE) ;;
+            OWNER|MEMBER|COLLABORATOR) refuse "trusted account must open pull requests as the publisher account" ;;
+            *) refuse "unrecognized author association" ;;
+          esac
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           fetch-depth: 0
@@ -67,4 +79,4 @@ jobs:
           fi
           python3 scripts/check_public_hygiene.py $RANGE $EXTRA
       - name: Test publication controls
-        run: python3 -m unittest scripts.tests.test_publication_controls scripts.tests.test_publisher_api_actor
+        run: python3 -m unittest scripts.tests.test_publication_controls scripts.tests.test_publisher_api_actor scripts.tests.test_publisher_gh

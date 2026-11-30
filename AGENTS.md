@@ -416,12 +416,16 @@ Before writing ANY fix, ask:
   PRs are squash-landed under the anonymous identity; external contributor
   identities are intentionally not preserved.
 - The GitHub CLI has its own credential, separate from the SSH key git
-  pushes with. Every `gh` command that creates or changes anything (pull
+  pushes with. Every CLI command that creates or changes anything (pull
   requests, comments, releases, workflow dispatches) runs through
-  `scripts/publisher_gh.sh`, which refuses unless the CLI is acting as the
-  publisher account. The pre-push hook and `scripts/merge_pr_local.sh` make
-  the same check, and the Identity Guard workflow fails any pull request
-  opened from a repository branch by another account.
+  `scripts/publisher_gh.sh`. It reads one token from the clone's isolated
+  publisher profile, verifies that exact token is the publisher account, and
+  runs the command with that same token; it refuses merges, deployment
+  approvals, and credential, alias or extension commands. The pre-push hook
+  and `scripts/merge_pr_local.sh` also refuse when the ambient CLI login is
+  not the publisher, and the Identity Guard workflow fails any pull request
+  that a repository writer or organization member opens under another
+  account, from a branch or from a fork.
 - `scripts/check_public_hygiene.py` enforces identity, message, path, and
   content hygiene at commit granularity, including binary blobs.
   `.githooks/pre-push` runs it on every push (activate once per clone:

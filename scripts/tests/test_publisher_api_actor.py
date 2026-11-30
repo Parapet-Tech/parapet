@@ -93,12 +93,6 @@ class ApiActorTests(unittest.TestCase):
 
 
 class WiringTests(unittest.TestCase):
-    def test_wrapper_checks_the_actor_before_running_the_cli(self):
-        script = (ROOT / "scripts" / "publisher_gh.sh").read_text()
-        check = script.index("check_publisher_context.py\" --api-only")
-        self.assertLess(check, script.index('exec gh "$@"'))
-        self.assertIn("set -eu", script)
-
     def test_push_and_landing_paths_run_the_full_context_check(self):
         for relative in (".githooks/pre-push", "scripts/merge_pr_local.sh"):
             with self.subTest(path=relative):
@@ -106,14 +100,11 @@ class WiringTests(unittest.TestCase):
                 self.assertIn("check_publisher_context.py", text)
                 self.assertNotIn("--api-only", text)
 
-    def test_workflow_refuses_repository_branch_prs_from_other_accounts(self):
+    def test_identity_workflow_runs_these_tests(self):
         workflow = (ROOT / ".github" / "workflows" / "identity-guard.yml").read_text()
-        self.assertIn('"$HEAD_REPO" = "$GITHUB_REPOSITORY"', workflow)
-        self.assertIn('"$PR_AUTHOR:$PR_AUTHOR_ID" != "parapet-worker:319884068"', workflow)
-        # Event fields reach the shell through env, never by interpolation.
-        guard = workflow[workflow.index("Refuse repository-branch") : workflow.index("actions/checkout")]
-        self.assertNotIn("${{", guard.split("run: |")[1])
         self.assertIn("scripts.tests.test_publisher_api_actor", workflow)
+        self.assertIn("scripts.tests.test_publisher_gh", workflow)
+        self.assertNotIn("pull_request_target", workflow)
 
 
 if __name__ == "__main__":
