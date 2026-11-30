@@ -352,6 +352,66 @@ class ExecutablePolicyTests(unittest.TestCase):
         self.tmp.chmod(0o777)
         self.assertIsNone(launcher.select_executable([str(self.exe)])[0])
 
+    def test_world_writable_non_sticky_grandparent_refuses_safe_executable(self):
+        # Safe binary and immediate parent beneath a world-writable grandparent.
+        grandparent = self.tmp / "cellar"
+        grandparent.mkdir(mode=0o755)
+        parent = grandparent / "bin"
+        parent.mkdir(mode=0o755)
+        exe = parent / "gh"
+        exe.write_bytes(b"#!/bin/sh\nexit 0\n")
+        exe.chmod(0o755)
+        grandparent.chmod(0o777)
+        selected, problem = launcher.select_executable([str(exe)])
+        self.assertIsNone(selected)
+        self.assertIn("world-writable ancestor", problem)
+        # Sticky world-writable ancestor (e.g. /tmp) is accepted.
+        grandparent.chmod(0o1777)
+        selected2, problem2 = launcher.select_executable([str(exe)])
+        self.assertEqual((selected2, problem2), (os.path.realpath(exe), ""))
+        # Operator-group-writable ancestor (e.g. Homebrew Cellar) is accepted.
+        grandparent.chmod(0o775)
+        selected3, problem3 = launcher.select_executable([str(exe)])
+        self.assertEqual((selected3, problem3), (os.path.realpath(exe), ""))
+
+    def test_symlink_candidate_checks_symlink_ancestors_too(self):
+        link_root = self.tmp / "link-root"
+        link_root.mkdir(mode=0o755)
+        link_bin = link_root / "bin"
+        link_bin.mkdir(mode=0o755)
+        link = link_bin / "gh"
+        link.symlink_to(self.exe)
+        link_root.chmod(0o777)
+        selected, problem = launcher.select_executable([str(link)])
+        self.assertIsNone(selected)
+        self.assertIn("world-writable ancestor", problem)
+
+    def test_ancestors_refuse_other_owner_and_untrusted_group_writer(self):
+        fake_path = Path("/a/b/c")
+        other_owner = os.stat_result((stat.S_IFDIR | 0o755, 0, 0, 1, 99999, 0, 0, 0, 0, 0))
+        self.assertIn(
+            "not owned by root or this user",
+            launcher._ancestors_problem(
+                fake_path, "test", stat_fn=lambda _p: other_owner,
+                trusted_uids=frozenset({0, 501}), allowed_gids=frozenset({20}),
+            ),
+        )
+        untrusted_group = os.stat_result((stat.S_IFDIR | 0o775, 0, 0, 1, 501, 88888, 0, 0, 0, 0))
+        self.assertIn(
+            "untrusted group",
+            launcher._ancestors_problem(
+                fake_path, "test", stat_fn=lambda _p: untrusted_group,
+                trusted_uids=frozenset({0, 501}), allowed_gids=frozenset({20}),
+            ),
+        )
+        trusted_group = os.stat_result((stat.S_IFDIR | 0o775, 0, 0, 1, 501, 20, 0, 0, 0, 0))
+        self.assertIsNone(
+            launcher._ancestors_problem(
+                fake_path, "test", stat_fn=lambda _p: trusted_group,
+                trusted_uids=frozenset({0, 501}), allowed_gids=frozenset({20}),
+            )
+        )
+
     def test_symlink_is_resolved_and_its_target_is_what_is_checked(self):
         link = self.tmp / "link"
         link.symlink_to(self.exe)
@@ -434,6 +494,18 @@ class KeyringSelectorTests(unittest.TestCase):
         self.selector.mkdir(mode=0o700)
         self.selector.chmod(0o770)
         self.assertIsInstance(launcher.ensure_selector_dir(self.selector), str)
+
+    def test_selector_beneath_world_writable_non_sticky_grandparent_is_refused(self):
+        grandparent = self.tmp / "workspace"
+        grandparent.mkdir(mode=0o755)
+        git_dir = grandparent / ".git"
+        git_dir.mkdir(mode=0o755)
+        selector = git_dir / "gh-parapet"
+        grandparent.chmod(0o777)
+        problem = launcher.ensure_selector_dir(selector)
+        self.assertIsInstance(problem, str)
+        self.assertIn("world-writable ancestor", problem)
+        self.assertFalse(selector.exists())
 
     def test_child_environment_is_built_from_an_allowlist(self):
         hostile = {

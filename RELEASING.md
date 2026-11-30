@@ -64,11 +64,18 @@ gh auth switch
 ```
 
 No token is placed in environment variables or on disk, and no per-clone CLI
-hash pin is required. `scripts/publisher_gh.sh` maintains a token-free
-`GH_CONFIG_DIR` selector under `<git-common-dir>/gh-parapet` that selects
-`parapet-worker` from the keyring, scrubs `GH_TOKEN`/`GITHUB_TOKEN`, and
-verifies `/user` returns `parapet-worker:319884068` before running the command.
-Verify the setup with `python3 scripts/check_publisher_context.py --api-only`.
+hash pin is required. `scripts/publisher_gh.sh` selects `gh` from fixed
+install paths, verifies permissions on the binary, selector, and their path
+ancestors, maintains a token-free `GH_CONFIG_DIR` selector under
+`<git-common-dir>/gh-parapet` that selects `parapet-worker` from the keyring,
+scrubs `GH_TOKEN`/`GITHUB_TOKEN`, and verifies `/user` returns
+`parapet-worker:319884068` before running the command. Verify the setup with
+`python3 scripts/check_publisher_context.py --api-only`. This launcher assumes
+a single-operator workstation trust boundary: root, the current OS user, and
+accounts in groups with write access to the CLI install or clone ancestor
+paths (for example macOS `admin` on `/opt/homebrew/Cellar` or `staff` on the
+workspace parent) are trusted; non-sticky world-writable, other-owner, and
+untrusted-group-writable ancestors are refused.
 
 ## Version identity
 

@@ -14,12 +14,15 @@ the OS credential store (keyring), and keeps their personal account active for
 other repositories. This launcher then:
 
 1. takes the CLI executable only from a fixed list of install locations
-   (never from PATH) and requires it and its parent directory to be owned by
-   root or the current user and writable only by their owner;
+   (never from PATH), requires the resolved file and its immediate parent to
+   be owned by root or the current user and writable only by their owner, and
+   checks every path ancestor up to `/` against untrusted owners, non-sticky
+   world-writable directories, and untrusted-group-writable directories;
 2. writes a token-free `GH_CONFIG_DIR` selector under `<git-common-dir>/gh-parapet`
-   naming only `parapet-worker` (with empty aliases and an isolated
-   `XDG_DATA_HOME` so global aliases and extensions are unreachable), while
-   scrubbing `GH_TOKEN` and `GITHUB_TOKEN` from the environment;
+   after checking the selector's path ancestors up to `/`, naming only
+   `parapet-worker` (with empty aliases and an isolated `XDG_DATA_HOME` so
+   global aliases and extensions are unreachable), while scrubbing `GH_TOKEN`
+   and `GITHUB_TOKEN` from the environment;
 3. asks the API who that keyring login resolves to (`gh api user`) and requires
    the publisher account by exact login and numeric ID (`parapet-worker:319884068`),
    which also catches the `gh` quirk of falling back to the active account's
@@ -47,14 +50,19 @@ repository settings: landing is `scripts/merge_pr_local.sh`, publication is
 the reviewed workflows, environment approval belongs to a human reviewer, and
 repository administration is not a publisher CLI action.
 
-Limits. Global `gh auth switch` in another shell does not change which account
-this launcher selects, because `gh` looks up the named `parapet-worker` entry
-in the OS keyring via the selector's `hosts.yml` rather than `~/.config/gh`.
-However, this launcher does not defend against a hostile process running as
-the same OS user: such a process can invoke `gh` directly, rewrite scripts or
-config, or log out `parapet-worker` between the `/user` check and `os.execve`.
-Making wrong attribution impossible against untrusted same-user code requires
-a separate OS user, session, or container without other accounts' credentials.
+Limits. This launcher operates under a single-operator workstation trust
+boundary. Global `gh auth switch` in another shell does not change which
+account this launcher selects, because `gh` looks up the named `parapet-worker`
+entry in the OS keyring via the selector's `hosts.yml` rather than
+`~/.config/gh`. However, root, the current OS user, and any account belonging
+to a group with write permission on an ancestor of the installed CLI or clone
+path (for example, macOS `admin` on `/opt/homebrew/Cellar` or `staff` on the
+operator's workspace parent) are inside the accepted workstation trust
+boundary: they can replace executables, scripts, or the selector, or invoke
+`gh` directly. Non-sticky world-writable ancestors, ancestors owned by other
+users, and ancestors writable by non-member groups are refused. Making wrong
+attribution impossible against untrusted local accounts requires a separate OS
+user, session, or container holding only the publisher credentials.
 """
 
 from __future__ import annotations
@@ -333,11 +341,50 @@ def command_problem(args: Sequence[str]):
     return None
 
 
+def _ancestors_problem(
+    start: Path,
+    label: str,
+    *,
+    stat_fn=os.stat,
+    trusted_uids: frozenset[int] | None = None,
+    allowed_gids: frozenset[int] | None = None,
+):
+    """Refuse ancestors owned by another user, world-writable, or untrusted-group-writable.
+
+    Sticky directories (such as `/tmp`) are accepted because non-owners cannot
+    rename entries they do not own. Group-writable ancestors whose group is one
+    of the operator's own groups (for example macOS `admin` on Homebrew Cellar
+    or `staff` on a workspace parent) are accepted under the documented
+    single-operator workstation trust boundary.
+    """
+    uids = trusted_uids if trusted_uids is not None else frozenset({0, os.geteuid()})
+    gids = (
+        allowed_gids
+        if allowed_gids is not None
+        else frozenset({os.getegid(), *os.getgroups()})
+    )
+    for ancestor in (start, *start.parents):
+        try:
+            status = stat_fn(ancestor)
+        except OSError:
+            return f"{label} ancestor cannot be read"
+        if status.st_uid not in uids:
+            return f"{label} has an ancestor not owned by root or this user"
+        mode = status.st_mode
+        if mode & stat.S_ISVTX:
+            continue
+        if mode & stat.S_IWOTH:
+            return f"{label} has a world-writable ancestor"
+        if (mode & stat.S_IWGRP) and status.st_gid not in gids:
+            return f"{label} has an ancestor writable by an untrusted group"
+    return None
+
+
 def executable_problem(path: str):
-    """Require a regular, executable, owner-only-writable file."""
+    """Require a regular, executable, owner-only-writable file under trusted ancestors."""
     try:
-        resolved = os.path.realpath(path)
-        for location in (resolved, os.path.dirname(resolved)):
+        resolved = Path(os.path.realpath(path))
+        for location in (resolved, resolved.parent):
             status = os.stat(location)
             if status.st_uid not in (0, os.geteuid()):
                 return "the CLI executable is not owned by root or this user"
@@ -350,6 +397,14 @@ def executable_problem(path: str):
             return "the CLI executable is not executable"
     except OSError:
         return "the CLI executable cannot be read"
+    problem = _ancestors_problem(resolved.parent.parent, "the CLI executable")
+    if problem:
+        return problem
+    candidate_parent = Path(os.path.realpath(os.path.dirname(path)))
+    if candidate_parent != resolved.parent:
+        problem = _ancestors_problem(candidate_parent, "the CLI executable")
+        if problem:
+            return problem
     return None
 
 
@@ -404,6 +459,11 @@ def ensure_selector_dir(selector_dir: Path):
     """Write the token-free `GH_CONFIG_DIR` selector naming only parapet-worker."""
     if not selector_dir.parent.is_dir():
         return "could not locate git common directory for publisher CLI selector"
+    problem = _ancestors_problem(
+        Path(os.path.realpath(selector_dir.parent)), "publisher CLI selector"
+    )
+    if problem:
+        return problem
     problem = _ensure_private_dir(selector_dir, "publisher CLI selector")
     if problem:
         return problem

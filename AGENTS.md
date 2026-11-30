@@ -435,9 +435,14 @@ Before writing ANY fix, ask:
   Use `scripts/check_publisher_context.py --api-only` to verify the publisher
   CLI keyring login standalone. The Identity Guard workflow fails any pull
   request that a repository writer or organization member opens under another
-  account, from a branch or from a fork. Keep credentials for other accounts
-  out of untrusted same-user contexts; the launcher cannot protect against a
-  hostile process running as the same OS user.
+  account, from a branch or from a fork. This launcher assumes a
+  single-operator workstation trust boundary: root, the current OS user, and
+  accounts in groups with write permission on ancestors of the installed CLI
+  or clone path (such as macOS `admin` on Homebrew Cellar or `staff` on the
+  workspace parent) are trusted, while non-sticky world-writable,
+  other-owner, and untrusted-group-writable ancestors are refused. Against
+  untrusted local accounts, use a separate OS user, session, or container
+  holding only the publisher credentials.
 - `scripts/check_public_hygiene.py` enforces identity, message, path, and
   content hygiene at commit granularity, including binary blobs.
   `.githooks/pre-push` runs it on every push (activate once per clone:
