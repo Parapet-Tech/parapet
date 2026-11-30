@@ -162,6 +162,12 @@ def load_local_blocklist() -> list[bytes]:
             )
             raise SystemExit(1) from error
         raise
+    if explicit and not literals:
+        print(
+            f"public hygiene: ERROR: HYGIENE_BLOCKLIST contains no active entries: {path!r}",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
     return literals
 
 

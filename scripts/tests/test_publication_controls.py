@@ -1110,7 +1110,17 @@ class HygieneRangeTests(unittest.TestCase):
             clean = self.commit(
                 repo, "clean", "parapet-worker", "319884068+parapet-worker@users.noreply.github.com"
             )
-            for bad_env in ("", str(repo / "missing-blocklist.local"), str(repo)):
+            empty_file = repo / "empty-blocklist.local"
+            empty_file.write_text("")
+            comment_only = repo / "comments-blocklist.local"
+            comment_only.write_text("# comment only\n\n   # another comment\n")
+            for bad_env in (
+                "",
+                str(repo / "missing-blocklist.local"),
+                str(repo),
+                str(empty_file),
+                str(comment_only),
+            ):
                 with self.subTest(blocklist=bad_env):
                     result = subprocess.run(
                         [
