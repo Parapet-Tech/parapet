@@ -17,6 +17,18 @@ ALLOWED_IDENTITY = "some one <someone@example.com>"
 EXPECTED_REMOTE = "git@github.com:Parapet-Tech/parapet.git"
 EXPECTED_SSH_ACTOR = "parapet-worker"
 EXPECTED_KEY_BASENAME = "parapet_publisher"
+EXPECTED_API_ACTOR = "parapet-worker:319884068"
+# The GitHub CLI authenticates separately from git's SSH transport. A clean
+# SSH push says nothing about which account `gh` would act as.
+API_ACTOR_PROBE = (
+    "gh",
+    "api",
+    "--hostname",
+    "github.com",
+    "user",
+    "--jq",
+    '.login+":"+(.id|tostring)',
+)
 FORBIDDEN_GIT_OVERRIDES = (
     "GIT_SSH",
     "GIT_SSH_COMMAND",
@@ -34,7 +46,11 @@ class CommandRunner(Protocol):
 
 class SubprocessRunner:
     def run(self, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(args, capture_output=True, text=True, check=False)
+        try:
+            return subprocess.run(args, capture_output=True, text=True, check=False)
+        except OSError as error:
+            # A missing executable is a failed probe, not a crash.
+            return subprocess.CompletedProcess(list(args), 127, "", str(error))
 
 
 @dataclass(frozen=True)
@@ -145,33 +161,50 @@ def verify_ssh_actor(probe: SshProbe, runner: CommandRunner) -> str | None:
     return None
 
 
+def verify_api_actor(runner: CommandRunner) -> str | None:
+    """Require the GitHub CLI to act as the publisher, by login and numeric ID."""
+    result = runner.run(API_ACTOR_PROBE)
+    if result.returncode != 0 or result.stdout.strip() != EXPECTED_API_ACTOR:
+        return "GitHub CLI is not acting as parapet-worker"
+    return None
+
+
 def check_context(
     context: PublisherContext, runner: CommandRunner
 ) -> list[str]:
-    """Validate static context before making the live actor probe."""
+    """Validate static context before making the live actor probes."""
     problems, probe = validate_context(context)
     if problems:
         return problems
     if probe is None:
         return ["publisher SSH probe could not be constructed"]
-    actor_problem = verify_ssh_actor(probe, runner)
-    if actor_problem:
-        problems.append(actor_problem)
+    for actor_problem in (verify_ssh_actor(probe, runner), verify_api_actor(runner)):
+        if actor_problem:
+            problems.append(actor_problem)
     return problems
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--remote", default="origin")
+    parser.add_argument(
+        "--api-only",
+        action="store_true",
+        help="check only the GitHub CLI actor (for commands that do not push)",
+    )
     args = parser.parse_args()
 
-    context = read_context(args.remote)
-    problems = check_context(context, SubprocessRunner())
+    runner = SubprocessRunner()
+    if args.api_only:
+        api_problem = verify_api_actor(runner)
+        problems = [api_problem] if api_problem else []
+    else:
+        problems = check_context(read_context(args.remote), runner)
 
     for problem in problems:
         print(f"publisher context: FAIL: {problem}", file=sys.stderr)
     if problems:
-        print("push refused; use the controlled parapet-worker publisher context", file=sys.stderr)
+        print("refused; use the controlled parapet-worker publisher context", file=sys.stderr)
         return 1
     print("publisher context: clean (parapet-worker)")
     return 0

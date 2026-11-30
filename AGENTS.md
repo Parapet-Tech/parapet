@@ -415,6 +415,13 @@ Before writing ANY fix, ask:
   server-side merges are committed by GitHub's noreply identity. External
   PRs are squash-landed under the anonymous identity; external contributor
   identities are intentionally not preserved.
+- The GitHub CLI has its own credential, separate from the SSH key git
+  pushes with. Every `gh` command that creates or changes anything (pull
+  requests, comments, releases, workflow dispatches) runs through
+  `scripts/publisher_gh.sh`, which refuses unless the CLI is acting as the
+  publisher account. The pre-push hook and `scripts/merge_pr_local.sh` make
+  the same check, and the Identity Guard workflow fails any pull request
+  opened from a repository branch by another account.
 - `scripts/check_public_hygiene.py` enforces identity, message, path, and
   content hygiene at commit granularity, including binary blobs.
   `.githooks/pre-push` runs it on every push (activate once per clone:
