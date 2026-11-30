@@ -71,17 +71,20 @@ class CommandPolicyTests(unittest.TestCase):
             ["pr", "view", "3", "--json", "author"],
             ["pr", "checks", "3", "--required"],
             ["release", "create", "v1.2.3", "--draft", "--verify-tag",
-             "--title", "Parapet v1.2.3", "--notes-file", notes, "a.whl", "b.whl"],
-            ["release", "upload", "v1.2.3", "a.whl"],
+             "--title", "Parapet v1.2.3", "--notes-file", notes, notes],
+            ["release", "upload", "v1.2.3", notes],
             ["release", "download", "v1.2.3", "--dir", "d"],
             ["workflow", "run", "py-sdk-publish.yml", "--repo", "Parapet-Tech/parapet",
              "--ref", "main",
              "-f", "tag=v1.2.3", "-f", "authorization=PUBLISH PYPI v1.2.3"],
             ["run", "view", "42", "--log-failed"],
             ["run", "list", "--workflow", "py-sdk-wheels.yml", "--limit", "5"],
-            ["api", "repos/o/r/branches/main/protection", "--jq", ".x"],
-            ["api", "-X", "GET", "repos/o/r/pulls?state=open&per_page=5", "--paginate"],
+            ["api", "repos/Parapet-Tech/parapet/branches/main/protection", "--jq", ".x"],
+            ["api", "-X", "GET",
+             "repos/Parapet-Tech/parapet/pulls?state=open&per_page=5", "--paginate"],
+            ["api", "repos/Parapet-Tech/parapet"],
             ["api", "user"],
+            ["repo", "view", "Parapet-Tech/parapet", "--json", "name"],
         ):
             with self.subTest(args=args):
                 self.assertIsNone(launcher.command_problem(args))
@@ -153,6 +156,53 @@ class CommandPolicyTests(unittest.TestCase):
         self.assertIsNone(
             launcher.command_problem(["pr", "view", "1", "-R", "Parapet-Tech/parapet"])
         )
+
+    def test_targets_named_by_url_branch_or_other_repository_are_refused(self):
+        # The repository must never come from a positional argument.
+        other_pr = "https://github.com/other-owner/other-repo/pull/1"
+        own_pr = "https://github.com/Parapet-Tech/parapet/pull/1"
+        for args in (
+            ["pr", "comment", other_pr, "--body", "x"],
+            ["pr", "comment", own_pr, "--body", "x"],
+            ["pr", "close", other_pr],
+            ["pr", "view", other_pr],
+            ["pr", "checks", other_pr],
+            ["pr", "diff", other_pr],
+            ["pr", "view", "some-branch"],
+            ["pr", "view", "other-owner:branch"],
+            ["pr", "view", "0"],
+            ["pr", "view", "01"],
+            ["pr", "view"],
+            ["repo", "view", "other-owner/other-repo"],
+            ["repo", "view"],
+            ["repo", "view", "https://github.com/Parapet-Tech/parapet"],
+            ["run", "view", "https://github.com/o/r/actions/runs/1"],
+            ["release", "view", "https://github.com/o/r/releases/tag/v1"],
+            ["release", "download", "../v1.2.3"],
+            ["release", "upload", "v1.2.3", str(self.tmp / "absent.whl")],
+            ["api", "repos/other-owner/other-repo/pulls"],
+            ["api", "repos/other-owner/other-repo"],
+            ["api", "repos/Parapet-Tech/parapet-other/pulls"],
+            ["api", "repos/Parapet-Tech/parapet/../../other-owner/other-repo/pulls"],
+            ["api", "repos/Parapet-Tech/parapet//pulls"],
+            ["api", "repos/{owner}/{repo}/pulls"],
+            ["api", "orgs/Parapet-Tech/members"],
+            ["api", "user/repos"],
+            ["api", "users/someone-else"],
+            ["api", "search/issues?q=repo:other-owner/other-repo"],
+        ):
+            with self.subTest(args=args):
+                self.assertIsNotNone(launcher.command_problem(args))
+        for args in (
+            ["pr", "comment", "61", "--body", "x"],
+            ["pr", "close", "61"],
+            ["pr", "view", "61"],
+            ["run", "view", "123456789"],
+            ["release", "view", "v1.2.3"],
+            ["release", "view", "parapet-ts/v0.1.0"],
+        ):
+            with self.subTest(args=args):
+                self.assertIsNone(launcher.command_problem(args))
 
     def test_only_the_release_workflows_can_be_dispatched(self):
         for name in ("identity-guard.yml", "parapet-rust.yml", "../x.yml", "1234"):
@@ -240,6 +290,9 @@ class CommandPolicyTests(unittest.TestCase):
             ["api", "graphql", "--input", "mutation.json"],
             ["api", "/graphql"],
             ["api", "graphql"],
+            ["api", "repos/Parapet-Tech/parapet/pulls", "-f", "title=x"],
+            ["api", "repos/Parapet-Tech/parapet/pulls", "--input", "body.json"],
+            ["api", "-X", "POST", "repos/Parapet-Tech/parapet/pulls"],
             ["api", "repos/o/r/pulls", "-f", "title=x"],
             ["api", "repos/o/r/pulls", "-F", "draft=true"],
             ["api", "repos/o/r/pulls", "--field", "title=x"],
@@ -383,11 +436,12 @@ class TokenBindingTests(unittest.TestCase):
             self.assertNotIn("/attacker", " ".join(seen.values()))
             self.assertNotIn(OTHER_TOKEN, seen.values())
             self.assertNotIn("example.com", seen.values())
-            for name in ("GH_HOST", "GH_REPO", "GH_PATH", "GIT_SSH_COMMAND",
+            for name in ("GH_HOST", "GH_PATH", "GIT_SSH_COMMAND",
                          "GIT_CONFIG_COUNT", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"):
                 self.assertNotIn(name, seen)
             self.assertEqual(seen["PATH"], launcher.CHILD_PATH)
             self.assertEqual(seen["GH_PROMPT_DISABLED"], "1")
+            self.assertEqual(seen["GH_REPO"], "Parapet-Tech/parapet")
             for name in ("GH_PAGER", "PAGER", "GIT_PAGER"):
                 self.assertEqual(seen[name], launcher.INERT_PAGER)
             for name in ("GH_EDITOR", "GIT_EDITOR", "VISUAL", "EDITOR",

@@ -62,37 +62,28 @@ LINK_TARGET_RES = (
     re.compile(r"^[ ]{0,3}\[[^\]\n]+\]:\s*([^<\s]\S*)", re.MULTILINE),
 )
 # Angle brackets. Whether `<x ...>` is markup depends on Markdown context
-# that regular expressions cannot follow (escapes, fences, nesting), so the
-# rule ignores context: wherever it appears, text that opens like a tag must
-# be either an autolink to an absolute URI or e-mail address, or a bare
-# placeholder such as `<venv>`: one name, no attributes, not an HTML, SVG or
-# MathML element. Anything else is refused, including inside code examples.
+# that regular expressions cannot follow (escapes, fences, nesting), and any
+# tag name, standard or not, is raw HTML to a renderer. So the rule ignores
+# context: wherever it appears, including inside code examples, text that
+# opens like a tag is refused unless it is an autolink to an absolute URI or
+# an e-mail address, or exactly one of the reviewed placeholders below.
+#
+# The placeholders exist because the product prints them: the CLI's own
+# output contains text such as `--state-dir <state-dir>`, and the packaged
+# documents quote that output and their install commands verbatim. Each is a
+# bare name with no attributes, so none can carry a URL, and none is an HTML,
+# SVG or MathML element. A new placeholder is a reviewed change to this list.
 TAG_OPENER_RE = re.compile(r"<(?=[A-Za-z/!?])")
 PLACEHOLDER_RE = re.compile(r"<([A-Za-z][A-Za-z0-9_\-]*)>")
 AUTOLINK_RE = re.compile(
     r"<(?:[A-Za-z][A-Za-z0-9+.\-]{1,31}://[^\s<>]*|[^\s<>@/\"'=]+@[^\s<>@/\"'=]+)>"
 )
-MARKUP_ELEMENT_NAMES = frozenset(
+REVIEWED_PLACEHOLDERS = frozenset(
     """
-    a abbr acronym address applet area article aside audio b base basefont bdi
-    bdo bgsound big blink blockquote body br button canvas caption center cite
-    code col colgroup command content data datalist dd del details dfn dialog
-    dir div dl dt element em embed fieldset figcaption figure font footer form
-    frame frameset h1 h2 h3 h4 h5 h6 head header hgroup hr html i iframe image
-    img input ins isindex kbd keygen label legend li link listing main map mark
-    marquee math menu menuitem meta meter multicol nav nextid nobr noembed
-    noframes noscript object ol optgroup option output p param picture
-    plaintext portal pre progress q rb rp rt rtc ruby s samp script search
-    section select shadow slot small source spacer span strike strong style sub
-    summary sup svg table tbody td template textarea tfoot th thead time title
-    tr track tt u ul var video wbr xmp
-    animate animatemotion animatetransform circle clippath defs desc ellipse
-    feblend fecolormatrix fecomposite feflood fegaussianblur feimage femerge
-    feoffset filter foreignobject g line lineargradient marker mask metadata
-    mpath path pattern polygon polyline radialgradient rect set stop switch
-    symbol text textpath tspan use view
-    annotation maction mfrac mi mn mo mrow ms mspace msqrt mstyle msub msup
-    mtable mtd mtext mtr semantics
+    LANE NODE ROLE bytes config count effect-root model_id new-dir
+    new-effect-root parapet-port path-to-parapet-wheel port run-id score
+    selector server-port state-dir target threshold upstream-base venv version
+    wheel-out-dir work-dir
     """.split()
 )
 EXTERNAL_LINK_PREFIXES = ("https://", "http://", "mailto:")
@@ -336,13 +327,13 @@ def link_targets(text: str) -> list[str]:
 
 def contains_raw_html(text: str) -> bool:
     """True when any angle bracket opens something other than an autolink or
-    a bare non-element placeholder. Deliberately ignores Markdown context."""
+    an exact reviewed placeholder. Deliberately ignores Markdown context."""
     for opener in TAG_OPENER_RE.finditer(text):
         position = opener.start()
         if AUTOLINK_RE.match(text, position):
             continue
         placeholder = PLACEHOLDER_RE.match(text, position)
-        if placeholder and placeholder.group(1).lower() not in MARKUP_ELEMENT_NAMES:
+        if placeholder and placeholder.group(1) in REVIEWED_PLACEHOLDERS:
             continue
         return True
     return False

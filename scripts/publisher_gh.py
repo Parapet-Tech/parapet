@@ -29,7 +29,9 @@ COMMANDS). Nothing that makes the CLI start another program or wait for
 input is accepted: no browser, editor or pager modes, no aliases or
 extensions, no credential or configuration commands, and content always
 comes from the command line or a named regular file. Commands act only on
-this repository. The child environment is built from a short allowlist, with
+this repository: a pull request or run is named by number and a release by
+tag, never by URL, the repository is fixed through GH_REPO, and `api` reads
+only this repository's endpoints. The child environment is built from a short allowlist, with
 the pager, editor and browser fixed to inert programs. `api` accepts a GET
 with no request body and never GraphQL. There is no command here that merges,
 approves a deployment, publishes or edits a release, or changes repository
@@ -76,7 +78,18 @@ INERT_EDITOR = "false"
 RELEASE_WORKFLOWS = frozenset(
     {"py-sdk-wheels.yml", "py-sdk-publish.yml", "github-release-publish.yml"}
 )
-API_ENDPOINT_RE = re.compile(r"[A-Za-z0-9_.\-/{}]+(?:\?[A-Za-z0-9_.\-=&%+,:]*)?")
+API_ENDPOINT_RE = re.compile(r"[A-Za-z0-9_.\-/]+(?:\?[A-Za-z0-9_.\-=&%+,:]*)?")
+# The only endpoints outside this repository: who the token is.
+API_GLOBAL_READS = frozenset({"user", "users/parapet-worker"})
+# How a positional argument may name its target. A pull request or run is a
+# plain number and a release is a plain tag, so the repository always comes
+# from the fixed GH_REPO and never from a URL or an owner/name in the argument.
+POSITIONAL_KINDS = {
+    "number": re.compile(r"[1-9][0-9]{0,11}"),
+    "tag": re.compile(r"[A-Za-z0-9][A-Za-z0-9._\-]*(?:/[A-Za-z0-9][A-Za-z0-9._\-]*)*"),
+    "repository": re.compile(re.escape(REPOSITORY)),
+    "workflow": re.compile("|".join(re.escape(name) for name in sorted(RELEASE_WORKFLOWS))),
+}
 
 
 @dataclass(frozen=True)
@@ -94,6 +107,7 @@ class Grammar:
     required: tuple = ()
     min_positionals: int = 0
     max_positionals: int = 0
+    first: str = ""
 
 
 def _grammar(
@@ -102,6 +116,7 @@ def _grammar(
     file_valued: str = "",
     required: str = "",
     positionals: tuple = (0, 0),
+    first: str = "",
 ) -> Grammar:
     return Grammar(
         frozenset(switches.split()),
@@ -110,6 +125,7 @@ def _grammar(
         tuple(frozenset(group.split("|")) for group in required.split()),
         positionals[0],
         positionals[1],
+        first,
     )
 
 
@@ -125,44 +141,57 @@ COMMANDS: Mapping[tuple, Grammar] = {
     ),
     ("pr", "comment"): _grammar(
         valued="--body -b --repo -R", file_valued="--body-file -F",
-        required=_BODY, positionals=(1, 1),
+        required=_BODY, positionals=(1, 1), first="number",
     ),
-    ("pr", "close"): _grammar(valued="--comment -c --repo -R", positionals=(1, 1)),
-    ("pr", "view"): _grammar(switches="--comments -c", valued=_READ, positionals=(0, 1)),
+    ("pr", "close"): _grammar(
+        valued="--comment -c --repo -R", positionals=(1, 1), first="number"
+    ),
+    ("pr", "view"): _grammar(
+        switches="--comments -c", valued=_READ, positionals=(1, 1), first="number"
+    ),
     ("pr", "list"): _grammar(
         valued=_READ + " --state -s --limit -L --head -H --base -B --author -A"
     ),
-    ("pr", "checks"): _grammar(switches="--required", valued=_READ, positionals=(0, 1)),
-    ("pr", "diff"): _grammar(switches="--name-only", valued="--repo -R", positionals=(0, 1)),
+    ("pr", "checks"): _grammar(
+        switches="--required", valued=_READ, positionals=(1, 1), first="number"
+    ),
+    ("pr", "diff"): _grammar(
+        switches="--name-only", valued="--repo -R", positionals=(1, 1), first="number"
+    ),
     ("release", "create"): _grammar(
         switches="--draft -d --verify-tag",
         valued="--title -t --target --repo -R",
         file_valued="--notes-file -F",
         required="--draft|-d --verify-tag --notes-file|-F",
-        positionals=(1, 16),
+        positionals=(1, 16), first="tag",
     ),
-    ("release", "upload"): _grammar(valued="--repo -R", positionals=(2, 16)),
-    ("release", "view"): _grammar(valued=_READ, positionals=(0, 1)),
+    ("release", "upload"): _grammar(
+        valued="--repo -R", positionals=(2, 16), first="tag"
+    ),
+    ("release", "view"): _grammar(valued=_READ, positionals=(1, 1), first="tag"),
     ("release", "list"): _grammar(valued=_READ + " --limit -L"),
     ("release", "download"): _grammar(
-        valued="--repo -R --dir -D --pattern -p", positionals=(1, 1)
+        valued="--repo -R --dir -D --pattern -p", positionals=(1, 1), first="tag"
     ),
     ("workflow", "run"): _grammar(
         valued="--repo -R --ref -r --raw-field -f", required="--ref|-r",
-        positionals=(1, 1),
+        positionals=(1, 1), first="workflow",
     ),
     ("workflow", "list"): _grammar(valued=_READ + " --limit -L"),
     ("run", "view"): _grammar(
         switches="--log --log-failed", valued=_READ + " --job -j --attempt -a",
-        positionals=(1, 1),
+        positionals=(1, 1), first="number",
     ),
     ("run", "list"): _grammar(
         valued=_READ + " --limit -L --workflow --branch --event --commit"
     ),
     ("run", "download"): _grammar(
-        valued="--repo -R --dir -D --name -n --pattern -p", positionals=(1, 1)
+        valued="--repo -R --dir -D --name -n --pattern -p", positionals=(1, 1),
+        first="number",
     ),
-    ("repo", "view"): _grammar(valued="--json --jq -q", positionals=(0, 1)),
+    ("repo", "view"): _grammar(
+        valued="--json --jq -q", positionals=(1, 1), first="repository"
+    ),
 }
 API_GRAMMAR = _grammar(
     switches="--paginate --slurp --include -i --silent",
@@ -222,6 +251,14 @@ def parse_arguments(label: str, args: Sequence[str], grammar: Grammar):
         return f"`{label}` flag {argument.split('=', 1)[0]} is not allowed"
     if not grammar.min_positionals <= len(positionals) <= grammar.max_positionals:
         return f"`{label}` has the wrong number of arguments"
+    if grammar.first:
+        # The target is named in one plain form; never a URL, a branch, or
+        # another repository. Any further positionals are files to attach.
+        if not POSITIONAL_KINDS[grammar.first].fullmatch(positionals[0]):
+            return f"`{label}` target must be a plain {grammar.first}"
+        for attachment in positionals[1:]:
+            if not os.path.isfile(attachment) or os.path.islink(attachment):
+                return f"`{label}` attachment must be a regular file"
     for group in grammar.required:
         if not group & set(flags):
             return f"`{label}` requires {' or '.join(sorted(group))}"
@@ -246,6 +283,12 @@ def api_problem(args: Sequence[str]):
     path = endpoint.split("?", 1)[0]
     if path == "graphql" or path.startswith("graphql/"):
         return "GraphQL is not available through the publisher CLI"
+    segments = path.split("/")
+    if "" in segments or "." in segments or ".." in segments:
+        return "`api` endpoint is not a plain repository path"
+    own = f"repos/{REPOSITORY}"
+    if path not in API_GLOBAL_READS and path != own and not path.startswith(own + "/"):
+        return f"`api` reads only {REPOSITORY}"
     return None
 
 
@@ -262,8 +305,6 @@ def command_problem(args: Sequence[str]):
     parsed = parse_arguments(label, args[2:], COMMANDS[(args[0], args[1])])
     if isinstance(parsed, str):
         return parsed
-    if label == "workflow run" and parsed[1][0] not in RELEASE_WORKFLOWS:
-        return "`workflow run` dispatches only the release workflows"
     return None
 
 
@@ -312,6 +353,9 @@ def base_environment(ambient: Mapping[str, str], profile: Path) -> dict:
         {
             "PATH": CHILD_PATH,
             "GH_CONFIG_DIR": str(profile),
+            # Every command targets this repository, whatever the working
+            # directory's remotes say.
+            "GH_REPO": REPOSITORY,
             "GH_PROMPT_DISABLED": "1",
             "GH_NO_UPDATE_NOTIFIER": "1",
             "GH_PAGER": INERT_PAGER,

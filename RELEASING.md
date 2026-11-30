@@ -89,8 +89,12 @@ Open one pull request that:
    has only the evaluator archive. Every relative link in them (inline
    links and images, and reference definitions) must resolve inside the
    archive, and they must contain no raw HTML, or the evaluator build
-   refuses. Angle brackets are allowed only for autolinks and for bare
-   placeholders such as `<venv>`, including inside code examples.
+   refuses. That rule ignores Markdown context: any text that opens like
+   a tag is refused, even inside code examples, except an autolink or one
+   of the exact placeholder names listed as `REVIEWED_PLACEHOLDERS` in
+   `scripts/build_release_evaluator.py` (the CLI prints several of them, and
+   the documents quote its output). A new placeholder is a reviewed change
+   to that list.
 
 The pull request builds all five wheels in CI. Land it with
 `scripts/merge_pr_local.sh` once it is reviewed and green. The resulting

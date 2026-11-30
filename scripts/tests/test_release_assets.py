@@ -313,6 +313,10 @@ class ReleaseAssetTests(unittest.TestCase):
             "```\n<b>fenced code</b>\n```\n",
             "[angle](<docs/a b.md>)",
             "<placeholder with spaces>",
+            # Any tag name is markup to a renderer, standard or not.
+            "<x-foo>", "<fencedframe>", "<unreviewed>", "generic `Vec<T>`",
+            # Reviewed names are exact: no other case, no attributes, no slash.
+            "<VENV>", "<Venv>", "<venv/>", "</venv>", "<venv class=x>", "<venv >",
             "<name attr=1>",
             "<javascript:alert(1)>",
         )
@@ -325,11 +329,38 @@ class ReleaseAssetTests(unittest.TestCase):
             "a < b and 1 <2 and x <= y",
             "python3 -m venv <venv> && <venv>/bin/python -m pip install <path-to-parapet-wheel>",
             "effective_raw: <score>\nthreshold: <threshold>\nrun_id: <run-id> <model_id>",
-            "generic `Vec<T>` and fn f<T>(x: Option<T>) {}",
+            "next: send one request, then parapet restore --state-dir <state-dir>",
         )
         for text in accepted:
             with self.subTest(accepted=text):
                 self.assertFalse(builder.contains_raw_html(text))
+
+    def test_reviewed_placeholders_are_inert_names_the_repository_uses(self) -> None:
+        html = {
+            "a", "b", "p", "i", "s", "u", "q", "base", "body", "data", "form",
+            "head", "html", "img", "link", "main", "map", "meta", "nav", "object",
+            "path", "script", "select", "slot", "source", "style", "svg", "math",
+            "template", "text", "time", "title", "track", "use", "var", "view",
+            "set", "line", "image", "embed", "frame", "iframe", "input", "label",
+        }
+        for name in builder.REVIEWED_PLACEHOLDERS:
+            with self.subTest(name=name):
+                self.assertNotIn(name.lower(), html)
+                self.assertRegex(name, r"\A[A-Za-z][A-Za-z0-9_\-]*\Z")
+        # Every placeholder the shipped documents use is on the list, and the
+        # shipped documents contain nothing else that opens like a tag.
+        root = Path(__file__).resolve().parents[2]
+        documents = [
+            root / "README.md",
+            root / "docs" / "local-first-use.md",
+            *sorted((root / "parapet" / "demo" / "v0").glob("*.md")),
+            *sorted((root / "docs" / "releases").glob("*/START_HERE.md")),
+            *sorted((root / "docs" / "releases").glob("*/RESULT_TEMPLATE.md")),
+        ]
+        self.assertGreaterEqual(len(documents), 4)
+        for document in documents:
+            with self.subTest(document=document.name):
+                self.assertFalse(builder.contains_raw_html(document.read_text()))
 
     def test_archive_matching_its_source_and_wheel_verifies(self) -> None:
         _, archive = self._build()
@@ -420,6 +451,8 @@ class ReleaseAssetTests(unittest.TestCase):
             "escaped backticks": '\\`<meta http-equiv="refresh" content="0; url=../outside.md">\\`',
             "orphan destination": '](<meta http-equiv="refresh" content="0; url=../outside.md">)',
             "bare element": "<style>",
+            "custom element": "<x-foo>",
+            "unreviewed placeholder": "python3 -m venv <my-venv>",
         }
         for label, markup in cases.items():
             with self.subTest(case=label):
