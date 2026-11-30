@@ -7,7 +7,6 @@ import importlib.util
 import json
 import os
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -34,6 +33,7 @@ context = _load("check_publisher_context_for_gh", "check_publisher_context.py")
 WORKER_TOKEN = "token-worker"
 OTHER_TOKEN = "token-other"
 ACTORS = {WORKER_TOKEN: "parapet-worker:319884068", OTHER_TOKEN: "a-personal-account:12345"}
+PR_CREATE = ["pr", "create", "--title", "t", "--body", "b", "--base", "main", "--head", "x"]
 
 
 class ScriptedRunner:
@@ -54,26 +54,41 @@ class ScriptedRunner:
         return subprocess.CompletedProcess(args, 0, ACTORS.get(token, "") + "\n", "")
 
 
-class CommandAllowlistTests(unittest.TestCase):
+class CommandPolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="publisher-gh-policy-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.notes = self.tmp / "notes.md"
+        self.notes.write_text("notes\n")
+
     def test_publisher_commands_are_accepted(self):
+        notes = str(self.notes)
         for args in (
-            ["pr", "create", "--fill"],
+            PR_CREATE,
+            ["pr", "create", "-t", "t", "-F", notes, "-B", "main", "-H", "x", "--draft"],
             ["pr", "comment", "61", "--body", "x"],
-            ["release", "create", "v1.2.3", "--draft"],
-            ["workflow", "run", "py-sdk-publish.yml", "-f", "tag=v1.2.3"],
-            ["api", "repos/Parapet-Tech/parapet/rulesets", "--method", "POST", "--input", "f.json"],
-            ["api", "--method", "DELETE", "repos/Parapet-Tech/parapet/rulesets/123"],
+            ["pr", "close", "61", "--comment", "superseded"],
+            ["pr", "view", "3", "--json", "author"],
+            ["pr", "checks", "3", "--required"],
+            ["release", "create", "v1.2.3", "--draft", "--verify-tag",
+             "--title", "Parapet v1.2.3", "--notes-file", notes, "a.whl", "b.whl"],
+            ["release", "upload", "v1.2.3", "a.whl"],
+            ["release", "download", "v1.2.3", "--dir", "d"],
+            ["workflow", "run", "py-sdk-publish.yml", "--repo", "o/r", "--ref", "main",
+             "-f", "tag=v1.2.3", "-f", "authorization=PUBLISH PYPI v1.2.3"],
+            ["run", "view", "42", "--log-failed"],
+            ["run", "list", "--workflow", "py-sdk-wheels.yml", "--limit", "5"],
             ["api", "repos/o/r/branches/main/protection", "--jq", ".x"],
             ["api", "-X", "GET", "repos/o/r/pulls?state=open&per_page=5", "--paginate"],
             ["api", "user"],
-            ["pr", "view", "3"],
         ):
             with self.subTest(args=args):
                 self.assertIsNone(launcher.command_problem(args))
 
-    def test_credential_alias_extension_and_unknown_commands_are_refused(self):
+    def test_commands_outside_the_publisher_surface_are_refused(self):
         for args in (
             [],
+            ["pr"],
             ["auth", "switch"],
             ["auth", "token"],
             ["config", "set", "git_protocol", "https"],
@@ -81,32 +96,91 @@ class CommandAllowlistTests(unittest.TestCase):
             ["extension", "install", "o/r"],
             ["some-alias"],
             ["-R", "o/r", "pr", "create"],
-            ["pr"],
-            ["release", "delete", "v1.2.3"],
-            ["run", "rerun", "1"],
             ["secret", "set", "X"],
-        ):
-            with self.subTest(args=args):
-                self.assertIsNotNone(launcher.command_problem(args))
-
-    def test_merging_and_deployment_approval_are_refused(self):
-        for args in (
             ["pr", "merge", "3"],
-            ["api", "--method", "PUT", "repos/o/r/pulls/3/merge"],
-            ["api", "-X", "POST", "repos/o/r/merges", "--input", "f.json"],
-            ["api", "-X", "POST", "repos/o/r/actions/runs/9/pending_deployments", "--input", "f.json"],
+            ["pr", "edit", "3", "--title", "x"],
+            ["release", "edit", "v1.2.3", "--draft=false"],
+            ["release", "delete", "v1.2.3"],
+            ["release", "delete-asset", "v1.2.3", "a.whl"],
+            ["run", "rerun", "1"],
+            ["run", "watch", "1"],
+            ["ruleset", "list"],
+            ["issue", "create", "--title", "x"],
+            ["browse"],
         ):
             with self.subTest(args=args):
                 self.assertIsNotNone(launcher.command_problem(args))
 
-    def test_api_is_not_a_general_escape_hatch(self):
-        # GraphQL can merge or change anything; request bodies and method
-        # overrides are how a "read" becomes a write.
+    def test_no_accepted_command_can_start_a_helper_program(self):
+        # Browser, editor and interactive modes hand the token to another program.
+        for args in (
+            ["pr", "view", "1", "--web"],
+            ["pr", "view", "1", "-w"],
+            ["pr", "create", "--web"],
+            [*PR_CREATE, "--web"],
+            [*PR_CREATE, "--editor"],
+            [*PR_CREATE, "--fill"],
+            ["pr", "create", "--title", "t", "--base", "main"],
+            ["pr", "comment", "1", "--editor"],
+            ["pr", "comment", "1", "--web"],
+            ["release", "view", "v1.2.3", "--web"],
+            ["release", "create", "v1.2.3", "--draft", "--verify-tag"],
+            ["release", "create", "v1.2.3", "--draft", "--verify-tag", "--generate-notes"],
+            ["repo", "view", "--web"],
+            ["workflow", "run", "x.yml", "--ref", "main", "--json"],
+            ["run", "view", "1", "--web"],
+            ["pr", "list", "--web"],
+        ):
+            with self.subTest(args=args):
+                self.assertIsNotNone(launcher.command_problem(args))
+        for (command, sub), grammar in launcher.COMMANDS.items():
+            with self.subTest(command=f"{command} {sub}"):
+                every = grammar.switches | grammar.valued | grammar.file_valued
+                self.assertFalse(every & {"--web", "--editor", "-e", "--fill", "--recover"})
+                self.assertFalse(every & {"-w", "-e"})
+
+    def test_releases_can_only_be_created_as_verified_drafts(self):
+        notes = str(self.notes)
+        base = ["release", "create", "v1.2.3", "--notes-file", notes]
+        self.assertIsNotNone(launcher.command_problem([*base, "--verify-tag"]))
+        self.assertIsNotNone(launcher.command_problem([*base, "--draft"]))
+        self.assertIsNotNone(
+            launcher.command_problem([*base, "--draft", "--verify-tag", "--latest"])
+        )
+        self.assertIsNotNone(
+            launcher.command_problem([*base, "--draft", "--verify-tag", "--prerelease"])
+        )
+        self.assertIsNone(launcher.command_problem([*base, "--draft", "--verify-tag"]))
+
+    def test_content_files_must_be_regular_named_files(self):
+        link = self.tmp / "link.md"
+        link.symlink_to(self.notes)
+        for value in ("-", str(self.tmp / "absent.md"), str(link), str(self.tmp)):
+            with self.subTest(value=value):
+                self.assertIsNotNone(
+                    launcher.command_problem(["pr", "comment", "1", "--body-file", value])
+                )
+        self.assertIsNotNone(launcher.command_problem(["pr", "comment", "1", "-"]))
+
+    def test_joined_unknown_and_valueless_flags_are_refused(self):
+        for args in (
+            ["pr", "view", "1", "--json=author"],
+            ["pr", "view", "1", "--json"],
+            ["pr", "view", "1", "-Ro/r"],
+            ["pr", "view", "1", "2"],
+            ["pr", "close"],
+            ["workflow", "run", "x.yml", "-F", "a=b", "--ref", "main"],
+            ["workflow", "run", "x.yml"],
+        ):
+            with self.subTest(args=args):
+                self.assertIsNotNone(launcher.command_problem(args))
+
+    def test_api_is_read_only_and_never_graphql(self):
         for args in (
             ["api", "graphql", "-f", "query=mutation { mergePullRequest }"],
             ["api", "graphql", "--input", "mutation.json"],
             ["api", "/graphql"],
-            ["api", "-X", "POST", "graphql", "--input", "m.json"],
+            ["api", "graphql"],
             ["api", "repos/o/r/pulls", "-f", "title=x"],
             ["api", "repos/o/r/pulls", "-F", "draft=true"],
             ["api", "repos/o/r/pulls", "--field", "title=x"],
@@ -118,17 +192,18 @@ class CommandAllowlistTests(unittest.TestCase):
             ["api", "repos/o/r/pulls", "-H", "X-HTTP-Method-Override: DELETE"],
             ["api", "repos/o/r/pulls", "--hostname", "example.com"],
             ["api", "-X", "GET", "-X", "POST", "repos/o/r/pulls"],
+            ["api", "-X", "GET", "--method", "GET", "repos/o/r/pulls"],
             ["api", "https://api.github.com/graphql"],
             ["api", "user", "repos/o/r"],
             ["api"],
+            ["api", "--method", "PUT", "repos/o/r/pulls/3/merge"],
+            ["api", "-X", "POST", "repos/o/r/merges"],
+            ["api", "-X", "POST", "repos/o/r/actions/runs/9/pending_deployments"],
             ["api", "-X", "PATCH", "repos/Parapet-Tech/parapet"],
             ["api", "-X", "DELETE", "repos/Parapet-Tech/parapet/git/refs/tags/v1.2.3"],
+            # Repository administration is not a publisher CLI action.
             ["api", "-X", "POST", "repos/Parapet-Tech/parapet/rulesets"],
-            ["api", "-X", "POST", "repos/Parapet-Tech/parapet/rulesets", "--input", "-"],
-            ["api", "-X", "POST", "repos/other/repo/rulesets", "--input", "f.json"],
-            ["api", "-X", "DELETE", "repos/Parapet-Tech/parapet/rulesets/1/../../x"],
-            ["api", "-X", "DELETE", "repos/Parapet-Tech/parapet/rulesets/1", "--input", "f.json"],
-            ["api", "-X", "PUT", "repos/Parapet-Tech/parapet/rulesets/1", "--input", "f.json"],
+            ["api", "-X", "DELETE", "repos/Parapet-Tech/parapet/rulesets/123"],
         ):
             with self.subTest(args=args):
                 self.assertIsNotNone(launcher.command_problem(args))
@@ -198,41 +273,69 @@ class TokenBindingTests(unittest.TestCase):
         self.profile.mkdir()
         self.gh = str(self.tmp / "gh")
 
-    def bind(self, runner, ambient=None, args=("pr", "create", "--fill")):
+    def bind(self, runner, ambient=None, args=PR_CREATE):
         return launcher.bound_invocation(
-            list(args), self.gh, self.profile, ambient or {"PATH": "/usr/bin"}, runner
+            list(args), self.gh, self.profile, ambient or {"HOME": "/home/user"}, runner
         )
 
     def test_verified_token_is_the_token_the_command_runs_with(self):
         command, env = self.bind(ScriptedRunner(WORKER_TOKEN))
-        self.assertEqual(command, [self.gh, "pr", "create", "--fill"])
+        self.assertEqual(command, [self.gh, *PR_CREATE])
         self.assertEqual(env["GH_TOKEN"], WORKER_TOKEN)
         self.assertEqual(env["GH_CONFIG_DIR"], str(self.profile))
 
     def test_stored_login_switched_after_the_probe_does_not_change_the_actor(self):
-        # The failure the review named: the stored active account changes
-        # between the check and the effect.
         runner = ScriptedRunner(WORKER_TOKEN, switch_after_probe=OTHER_TOKEN)
-        command, env = self.bind(runner)
+        _command, env = self.bind(runner)
         self.assertEqual(runner.stored_token, OTHER_TOKEN)
         self.assertEqual(env["GH_TOKEN"], WORKER_TOKEN)
 
     def test_profile_holding_another_account_is_refused(self):
-        outcome = self.bind(ScriptedRunner(OTHER_TOKEN))
-        self.assertIsInstance(outcome, str)
+        self.assertIsInstance(self.bind(ScriptedRunner(OTHER_TOKEN)), str)
 
-    def test_ambient_credential_selectors_never_reach_the_cli(self):
-        ambient = {name: "ambient" for name in launcher.SCRUBBED_ENVIRONMENT}
-        ambient["PATH"] = "/usr/bin"
+    def test_child_environment_is_built_from_an_allowlist(self):
+        hostile = {
+            "HOME": "/home/user",
+            "LANG": "C",
+            "PATH": "/attacker/bin",
+            "GH_TOKEN": OTHER_TOKEN,
+            "GITHUB_TOKEN": OTHER_TOKEN,
+            "GH_ENTERPRISE_TOKEN": OTHER_TOKEN,
+            "GH_HOST": "example.com",
+            "GH_REPO": "other/repo",
+            "GH_CONFIG_DIR": "/attacker/config",
+            "GH_PATH": "/attacker/git",
+            "GH_BROWSER": "/attacker/helper",
+            "BROWSER": "/attacker/helper",
+            "GH_PAGER": "/attacker/helper",
+            "PAGER": "/attacker/helper",
+            "GH_EDITOR": "/attacker/helper",
+            "GIT_EDITOR": "/attacker/helper",
+            "VISUAL": "/attacker/helper",
+            "EDITOR": "/attacker/helper",
+            "GIT_SSH_COMMAND": "/attacker/helper",
+            "GIT_CONFIG_COUNT": "1",
+            "LD_PRELOAD": "/attacker/lib",
+            "DYLD_INSERT_LIBRARIES": "/attacker/lib",
+        }
         runner = ScriptedRunner(WORKER_TOKEN)
-        command, env = self.bind(runner, ambient=ambient)
-        token_env = runner.calls[0][1]
-        for name in launcher.SCRUBBED_ENVIRONMENT:
-            if name != "GH_CONFIG_DIR":
-                self.assertNotIn(name, token_env)
-        self.assertEqual(token_env["GH_CONFIG_DIR"], str(self.profile))
+        _command, env = self.bind(runner, ambient=hostile)
+        for seen in (env, *(call[1] for call in runner.calls)):
+            self.assertNotIn("/attacker", " ".join(seen.values()))
+            self.assertNotIn(OTHER_TOKEN, seen.values())
+            self.assertNotIn("example.com", seen.values())
+            for name in ("GH_HOST", "GH_REPO", "GH_PATH", "GIT_SSH_COMMAND",
+                         "GIT_CONFIG_COUNT", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"):
+                self.assertNotIn(name, seen)
+            self.assertEqual(seen["PATH"], launcher.CHILD_PATH)
+            self.assertEqual(seen["GH_PROMPT_DISABLED"], "1")
+            for name in ("GH_PAGER", "PAGER", "GIT_PAGER"):
+                self.assertEqual(seen[name], launcher.INERT_PAGER)
+            for name in ("GH_EDITOR", "GIT_EDITOR", "VISUAL", "EDITOR",
+                         "GH_BROWSER", "BROWSER"):
+                self.assertEqual(seen[name], launcher.INERT_EDITOR)
+        self.assertEqual(env["HOME"], "/home/user")
         self.assertEqual(env["GH_TOKEN"], WORKER_TOKEN)
-        self.assertNotIn("GH_HOST", env)
 
     def test_every_call_uses_the_one_resolved_executable_and_public_host(self):
         runner = ScriptedRunner(WORKER_TOKEN)
@@ -244,17 +347,15 @@ class TokenBindingTests(unittest.TestCase):
 
     def test_missing_executable_profile_or_token_fail_closed(self):
         runner = ScriptedRunner(WORKER_TOKEN)
+        view = ["pr", "view", "1"]
         self.assertIsInstance(
-            launcher.bound_invocation(["pr", "view", "1"], None, self.profile, {}, runner), str
+            launcher.bound_invocation(view, None, self.profile, {}, runner), str
         )
         self.assertIsInstance(
-            launcher.bound_invocation(["pr", "view", "1"], "gh", self.profile, {}, runner), str
+            launcher.bound_invocation(view, "gh", self.profile, {}, runner), str
         )
         self.assertIsInstance(
-            launcher.bound_invocation(
-                ["pr", "view", "1"], self.gh, self.tmp / "absent", {}, runner
-            ),
-            str,
+            launcher.bound_invocation(view, self.gh, self.tmp / "absent", {}, runner), str
         )
         self.assertIsInstance(self.bind(ScriptedRunner("")), str)
         self.assertIsInstance(self.bind(ScriptedRunner("two words")), str)
@@ -262,32 +363,43 @@ class TokenBindingTests(unittest.TestCase):
     def test_refused_command_makes_no_cli_call(self):
         runner = ScriptedRunner(WORKER_TOKEN)
         self.assertIsInstance(self.bind(runner, args=("auth", "switch")), str)
+        self.assertIsInstance(self.bind(runner, args=("pr", "view", "1", "--web")), str)
         self.assertEqual(runner.calls, [])
 
     def test_expected_actor_matches_the_context_checker(self):
         self.assertEqual(launcher.EXPECTED_API_ACTOR, context.EXPECTED_API_ACTOR)
 
 
+# Stand-in CLI. It keeps its state beside the profile because the launcher
+# gives it no ambient environment to read.
 FAKE_GH = textwrap.dedent(
     """\
-    #!/usr/bin/env python3
-    # Stand-in CLI with a stored login that another process can switch.
+    #!{python}
     import json, os, sys
-    state = os.path.join(os.environ["GH_CONFIG_DIR"], "active")
-    actors = json.loads(os.environ["FAKE_ACTORS"])
+    profile = os.environ["GH_CONFIG_DIR"]
+    state = os.path.join(profile, "active")
+    actors = json.load(open(os.path.join(profile, "actors.json")))
     args = sys.argv[1:]
     stored = open(state).read().strip()
     if args[:2] == ["auth", "token"]:
         print(stored)
     elif args[:1] == ["api"]:
         print(actors.get(os.environ.get("GH_TOKEN", stored), ""))
-        # Simulate a concurrent `auth switch` landing right after the probe.
-        open(state, "w").write(os.environ["FAKE_SWITCH_TO"])
+        # Simulate a concurrent account switch landing right after the probe.
+        open(state, "w").write(open(os.path.join(profile, "switch_to")).read())
     else:
-        with open(os.environ["FAKE_EFFECT_LOG"], "w") as log:
-            json.dump({"args": args, "token": os.environ.get("GH_TOKEN", stored)}, log)
+        with open(os.path.join(profile, "effect.json"), "w") as log:
+            json.dump(
+                {{
+                    "args": args,
+                    "token": os.environ.get("GH_TOKEN", stored),
+                    "browser": os.environ.get("GH_BROWSER"),
+                    "environment": sorted(os.environ),
+                }},
+                log,
+            )
     """
-)
+).format(python=sys.executable)
 
 
 class EndToEndBindingTests(unittest.TestCase):
@@ -302,6 +414,8 @@ class EndToEndBindingTests(unittest.TestCase):
         profile = repo / ".git" / "gh-parapet"
         profile.mkdir()
         (profile / "active").write_text(WORKER_TOKEN)
+        (profile / "actors.json").write_text(json.dumps(ACTORS))
+        (profile / "switch_to").write_text(OTHER_TOKEN)
         bindir = tmp / "bin"
         bindir.mkdir(mode=0o755)
         fake = bindir / "gh"
@@ -309,14 +423,13 @@ class EndToEndBindingTests(unittest.TestCase):
         fake.chmod(0o755)
         return tmp, repo, profile, fake
 
-    def launch(self, tmp, repo, fake, extra_path=None):
-        effect = tmp / "effect.json"
+    def launch(self, tmp, repo, fake, argv=PR_CREATE, extra_env=None, extra_path=None):
         driver = (
             "import importlib.util, sys\n"
             f"spec = importlib.util.spec_from_file_location('l', {str(ROOT / 'scripts' / 'publisher_gh.py')!r})\n"
             "l = importlib.util.module_from_spec(spec); sys.modules['l'] = l\n"
             "spec.loader.exec_module(l)\n"
-            f"raise SystemExit(l.main(['pr', 'create', '--fill'], candidates=[{str(fake)!r}]))\n"
+            f"raise SystemExit(l.main({list(argv)!r}, candidates=[{str(fake)!r}]))\n"
         )
         path = os.environ["PATH"]
         if extra_path:
@@ -324,18 +437,15 @@ class EndToEndBindingTests(unittest.TestCase):
         env = {
             "PATH": path,
             "HOME": str(tmp),
-            "FAKE_ACTORS": json.dumps(ACTORS),
-            "FAKE_SWITCH_TO": OTHER_TOKEN,
-            "FAKE_EFFECT_LOG": str(effect),
             # Ambient selectors pointing at the wrong account must be ignored.
             "GH_TOKEN": OTHER_TOKEN,
             "GH_CONFIG_DIR": str(tmp / "ambient"),
+            **(extra_env or {}),
         }
-        result = subprocess.run(
+        return subprocess.run(
             [sys.executable, "-c", driver],
             cwd=repo, env=env, capture_output=True, text=True, check=False,
         )
-        return result, effect
 
     def pin(self, repo, digest):
         subprocess.run(
@@ -347,37 +457,65 @@ class EndToEndBindingTests(unittest.TestCase):
     def test_effect_uses_the_verified_token_after_a_stored_account_switch(self):
         tmp, repo, profile, fake = self.stage()
         self.pin(repo, hashlib.sha256(fake.read_bytes()).hexdigest())
-        result, effect = self.launch(tmp, repo, fake)
+        result = self.launch(tmp, repo, fake)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((profile / "active").read_text(), OTHER_TOKEN)
-        recorded = json.loads(effect.read_text())
-        self.assertEqual(recorded, {"args": ["pr", "create", "--fill"], "token": WORKER_TOKEN})
+        recorded = json.loads((profile / "effect.json").read_text())
+        self.assertEqual(recorded["args"], PR_CREATE)
+        self.assertEqual(recorded["token"], WORKER_TOKEN)
 
     def test_unpinned_or_replaced_executable_never_runs(self):
-        tmp, repo, _profile, fake = self.stage()
-        result, effect = self.launch(tmp, repo, fake)
+        tmp, repo, profile, fake = self.stage()
+        result = self.launch(tmp, repo, fake)
         self.assertEqual(result.returncode, 1)
         self.assertIn("pinned", result.stderr)
-        self.assertFalse(effect.exists())
+        self.assertFalse((profile / "effect.json").exists())
         self.pin(repo, hashlib.sha256(fake.read_bytes()).hexdigest())
         fake.write_text(FAKE_GH + "# replaced after the pin\n")
-        result, effect = self.launch(tmp, repo, fake)
+        result = self.launch(tmp, repo, fake)
         self.assertEqual(result.returncode, 1)
         self.assertIn("pinned digest", result.stderr)
-        self.assertFalse(effect.exists())
+        self.assertFalse((profile / "effect.json").exists())
 
     def test_a_stand_in_first_on_path_is_never_used(self):
-        tmp, repo, _profile, fake = self.stage()
+        tmp, repo, profile, fake = self.stage()
         self.pin(repo, hashlib.sha256(fake.read_bytes()).hexdigest())
         shadow = tmp / "shadow"
         shadow.mkdir()
         marker = tmp / "shadow-ran"
         (shadow / "gh").write_text(f"#!/bin/sh\ntouch {marker}\n")
         (shadow / "gh").chmod(0o755)
-        result, effect = self.launch(tmp, repo, fake, extra_path=str(shadow))
+        result = self.launch(tmp, repo, fake, extra_path=str(shadow))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(marker.exists())
-        self.assertTrue(effect.exists())
+        self.assertTrue((profile / "effect.json").exists())
+
+    def test_a_helper_named_in_the_environment_is_never_reachable(self):
+        # The reviewed attack: point the browser selector at a program, then
+        # ask an accepted command to open the browser.
+        tmp, repo, profile, fake = self.stage()
+        self.pin(repo, hashlib.sha256(fake.read_bytes()).hexdigest())
+        marker = tmp / "helper-ran"
+        helper = tmp / "helper"
+        helper.write_text(f"#!/bin/sh\ntouch {marker}\n")
+        helper.chmod(0o755)
+        hooks = {name: str(helper) for name in (
+            "GH_BROWSER", "BROWSER", "GH_PAGER", "PAGER", "GH_EDITOR",
+            "GIT_EDITOR", "VISUAL", "EDITOR",
+        )}
+        refused = self.launch(
+            tmp, repo, fake, argv=["pr", "view", "1", "--web"], extra_env=hooks
+        )
+        self.assertEqual(refused.returncode, 1)
+        self.assertFalse((profile / "effect.json").exists())
+        accepted = self.launch(
+            tmp, repo, fake, argv=["pr", "view", "1"], extra_env=hooks
+        )
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        recorded = json.loads((profile / "effect.json").read_text())
+        self.assertEqual(recorded["browser"], launcher.INERT_EDITOR)
+        self.assertNotIn(str(helper), json.dumps(recorded))
+        self.assertFalse(marker.exists())
 
     def test_shell_launcher_delegates_to_the_bound_launcher(self):
         script = (ROOT / "scripts" / "publisher_gh.sh").read_text()

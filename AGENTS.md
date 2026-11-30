@@ -421,10 +421,12 @@ Before writing ANY fix, ask:
   `scripts/publisher_gh.sh`. It runs only the CLI executable whose digest the
   operator pinned for the clone, reads one token from the clone's isolated
   publisher profile, verifies that exact token is the publisher account, and
-  runs the command with that same token. It accepts a fixed set of commands:
-  no merges, deployment approvals, GraphQL, or credential, alias or extension
-  commands, and `api` only for reads and the listed settings requests. Keep
-  credentials for any other account out of the publisher's environment; the
+  runs the command with that same token in a minimal environment. It accepts
+  a fixed set of commands with fixed flags: nothing that opens a browser,
+  editor or pager, no merges, deployment approvals, release edits, GraphQL,
+  repository settings, or credential, alias or extension commands, and `api`
+  only for reads. Keep credentials for any other account out of the
+  publisher's environment; the
   launcher cannot protect against a process that can read them. The pre-push hook
   and `scripts/merge_pr_local.sh` also refuse when the ambient CLI login is
   not the publisher, and the Identity Guard workflow fails any pull request

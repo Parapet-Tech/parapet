@@ -52,27 +52,28 @@ EXPECTED_DIRS = (
 )
 CHECKSUM_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
 # Every form a packaged document can use to point at another file: inline
-# links and images (with an optional title or angle brackets), reference
-# definitions, and every URL-bearing HTML attribute.
+# links and images (with an optional title or angle brackets) and reference
+# definitions. Raw HTML is not accepted in packaged documents at all, so no
+# HTML attribute or embedded style can carry a target.
 LINK_TARGET_RES = (
     re.compile(r"\]\(\s*<([^>\n]*)>[^)\n]*\)"),
     re.compile(r"\]\(\s*([^<)\s][^)\s]*)[^)\n]*\)"),
     re.compile(r"^[ ]{0,3}\[[^\]\n]+\]:\s*<([^>\n]*)>", re.MULTILINE),
     re.compile(r"^[ ]{0,3}\[[^\]\n]+\]:\s*([^<\s]\S*)", re.MULTILINE),
 )
-HTML_URL_ATTRIBUTES = (
-    "href", "src", "srcset", "imagesrcset", "poster", "data", "action",
-    "formaction", "cite", "background", "longdesc", "manifest", "usemap",
-    "ping", "icon", "archive", "codebase", "classid", "profile", "xlink:href",
+# Text a Markdown renderer shows literally, where `<` is not markup.
+FENCED_CODE_RE = re.compile(
+    r"^[ ]{0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^[ ]{0,3}\1[`~]*[ ]*$|\Z)",
+    re.MULTILINE | re.DOTALL,
 )
-_HTML_ATTRIBUTE = r"(?<![\w:.-])(" + "|".join(HTML_URL_ATTRIBUTES) + r")\s*=\s*"
-HTML_TARGET_RES = (
-    re.compile(_HTML_ATTRIBUTE + r'"([^"]*)"', re.IGNORECASE),
-    re.compile(_HTML_ATTRIBUTE + r"'([^']*)'", re.IGNORECASE),
-    re.compile(_HTML_ATTRIBUTE + r"""([^\s"'>]+)""", re.IGNORECASE),
+INLINE_CODE_RE = re.compile(r"(`+)(?!`).+?(?<!`)\1(?!`)", re.DOTALL)
+# Angle brackets that are Markdown syntax, not HTML: bracketed link
+# destinations, and autolinks to an absolute URI or an e-mail address.
+ANGLE_DESTINATION_RE = re.compile(r"(\]\(\s*|^[ ]{0,3}\[[^\]\n]+\]:\s*)<[^>\n]*>", re.MULTILINE)
+AUTOLINK_RE = re.compile(
+    r"<(?:[A-Za-z][A-Za-z0-9+.\-]{1,31}:[^\s<>]*|[^\s<>@]+@[^\s<>@]+)>"
 )
-# Attributes whose value is a list of URLs, not one URL.
-HTML_URL_LIST_ATTRIBUTES = {"srcset": ",", "imagesrcset": ",", "ping": None, "archive": None}
+RAW_HTML_RE = re.compile(r"<[A-Za-z/!?]")
 EXTERNAL_LINK_PREFIXES = ("https://", "http://", "mailto:")
 
 
@@ -305,23 +306,20 @@ def verify_evaluator_dir(layout: EvaluatorLayout, root: Path) -> None:
 
 
 def link_targets(text: str) -> list[str]:
-    """Every link, image, reference-definition and HTML URL target in a document."""
+    """Every link, image and reference-definition target in a document."""
     targets: list[str] = []
     for pattern in LINK_TARGET_RES:
         targets.extend(match.strip() for match in pattern.findall(text))
-    for pattern in HTML_TARGET_RES:
-        for attribute, value in pattern.findall(text):
-            name = attribute.lower()
-            if name not in HTML_URL_LIST_ATTRIBUTES:
-                targets.append(value.strip())
-                continue
-            # A URL list: each entry is a URL, optionally followed by a
-            # descriptor such as `2x` or `640w`.
-            for entry in value.split(HTML_URL_LIST_ATTRIBUTES[name]):
-                words = entry.split()
-                if words:
-                    targets.append(words[0])
     return [target for target in targets if target]
+
+
+def contains_raw_html(text: str) -> bool:
+    """True when a document has markup a renderer would treat as HTML."""
+    rendered = FENCED_CODE_RE.sub("", text)
+    rendered = INLINE_CODE_RE.sub("", rendered)
+    rendered = ANGLE_DESTINATION_RE.sub("", rendered)
+    rendered = AUTOLINK_RE.sub("", rendered)
+    return RAW_HTML_RE.search(rendered) is not None
 
 
 def verify_link_closure(root: Path) -> None:
@@ -329,6 +327,9 @@ def verify_link_closure(root: Path) -> None:
     resolved_root = root.resolve()
     for document in sorted(root.rglob("*.md")):
         text = document.read_text(encoding="utf-8")
+        if contains_raw_html(text):
+            relative = document.relative_to(root).as_posix()
+            raise BuildError(f"{relative} contains raw HTML")
         for raw_target in link_targets(text):
             target = raw_target.split("#", 1)[0].split("?", 1)[0]
             if not target or target.startswith(EXTERNAL_LINK_PREFIXES):

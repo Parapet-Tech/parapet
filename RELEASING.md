@@ -87,8 +87,9 @@ Open one pull request that:
    `RESULT_TEMPLATE.md`, starting from the previous release's directory;
 3. makes `README.md` and `docs/local-first-use.md` correct for someone who
    has only the evaluator archive. Every relative link in them (inline
-   links and images, reference definitions, and HTML `href` or `src`) must
-   resolve inside the archive, or the evaluator build refuses.
+   links and images, and reference definitions) must resolve inside the
+   archive, and they must contain no raw HTML, or the evaluator build
+   refuses.
 
 The pull request builds all five wheels in CI. Land it with
 `scripts/merge_pr_local.sh` once it is reviewed and green. The resulting

@@ -11,20 +11,23 @@ observation, not a binding. This launcher therefore:
    can write, and requires its SHA-256 to equal the digest the operator
    pinned for this clone (`git config --local parapet.publisherGhSha256`);
 2. reads one token from the clone's isolated publisher profile
-   (`<git-common-dir>/gh-parapet`), ignoring the ambient login and any token
-   or host override in the environment;
+   (`<git-common-dir>/gh-parapet`), ignoring the ambient login;
 3. asks the API who that exact token is and requires the publisher account by
    login and numeric ID;
 4. replaces itself with the requested command, passing that same token as
    GH_TOKEN, which the CLI prefers over every stored credential.
 
-Only an allowlist of built-in commands is accepted, so aliases, extensions
-and credential or configuration commands cannot run between the check and the
-effect. `api` is not a general escape hatch: it accepts GET requests with no
-request body, never GraphQL, and otherwise only the exact method and endpoint
-pairs listed in API_WRITE_SCHEMAS. Merging and approving a deployment are
-therefore unreachable here on purpose: landing is `scripts/merge_pr_local.sh`,
-and environment approval belongs to a human reviewer.
+Command policy. Each accepted command has an explicit flag grammar (see
+COMMANDS). Nothing that makes the CLI start another program is accepted: no
+browser, editor or pager modes, no aliases or extensions, no credential or
+configuration commands. The child environment is built from a short allowlist
+rather than inherited, so no helper selector or credential variable reaches
+the CLI, and the pager and editor are fixed to inert programs. `api` accepts a
+GET with no request body and never GraphQL. There is no command here that
+merges, approves a deployment, publishes or edits a release, or changes
+repository settings: landing is `scripts/merge_pr_local.sh`, publication is
+the reviewed workflows, environment approval belongs to a human reviewer, and
+repository administration is not a publisher CLI action.
 
 Limits. This binds the actor for commands sent through it, on a machine where
 the pinned executable and this clone's git config are not attacker-writable.
@@ -43,6 +46,7 @@ import re
 import stat
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Protocol, Sequence
 
@@ -50,45 +54,105 @@ from typing import Mapping, Protocol, Sequence
 EXPECTED_API_ACTOR = "parapet-worker:319884068"
 HOSTNAME = "github.com"
 PROFILE_DIRNAME = "gh-parapet"
-# Anything here could redirect the CLI to another credential or host.
-SCRUBBED_ENVIRONMENT = (
-    "GH_TOKEN",
-    "GITHUB_TOKEN",
-    "GH_ENTERPRISE_TOKEN",
-    "GITHUB_ENTERPRISE_TOKEN",
-    "GH_HOST",
-    "GH_CONFIG_DIR",
-)
 # Operator-managed install locations. PATH is never consulted.
 GH_CANDIDATES = ("/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh")
 GH_PIN_CONFIG = "parapet.publisherGhSha256"
-ALLOWED_COMMANDS: Mapping[str, frozenset[str] | None] = {
-    "api": None,
-    "pr": frozenset(
-        {"create", "comment", "close", "edit", "ready", "reopen",
-         "view", "list", "checks", "diff", "status"}
-    ),
-    "issue": frozenset(
-        {"create", "comment", "close", "edit", "reopen", "view", "list", "status"}
-    ),
-    "release": frozenset(
-        {"create", "upload", "edit", "delete-asset", "view", "list", "download"}
-    ),
-    "workflow": frozenset({"run", "view", "list"}),
-    "run": frozenset({"view", "list", "watch", "download"}),
-    "repo": frozenset({"view"}),
-    "ruleset": frozenset({"view", "list", "check"}),
-}
-# `api` reads: flags that cannot change the method or add a request body.
-API_READ_FLAGS_WITH_VALUE = frozenset({"--jq", "-q", "--template", "-t", "--cache"})
-API_READ_FLAGS = frozenset({"--paginate", "--slurp", "--include", "-i", "--silent"})
-# `api` writes: exact method and endpoint pairs, each with a JSON body file.
-# These are the one-time repository settings RELEASING.md requires.
-API_WRITE_SCHEMAS = (
-    ("POST", re.compile(r"repos/Parapet-Tech/parapet/rulesets")),
-    ("DELETE", re.compile(r"repos/Parapet-Tech/parapet/rulesets/[0-9]+")),
-)
+# The only ambient variables the CLI receives. Everything else, including
+# every credential, host, browser, editor and pager selector, is dropped.
+INHERITED_ENVIRONMENT = ("HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TERM")
+CHILD_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+INERT_PAGER = "cat"
+INERT_EDITOR = "false"
 API_ENDPOINT_RE = re.compile(r"[A-Za-z0-9_.\-/{}]+(?:\?[A-Za-z0-9_.\-=&%+,:]*)?")
+
+
+@dataclass(frozen=True)
+class Grammar:
+    """What one command accepts: switches, valued flags, and required flags."""
+
+    switches: frozenset[str] = frozenset()
+    valued: frozenset[str] = frozenset()
+    file_valued: frozenset[str] = frozenset()
+    required: frozenset[str] = frozenset()
+    min_positionals: int = 0
+    max_positionals: int = 0
+
+
+def _grammar(
+    switches: str = "",
+    valued: str = "",
+    file_valued: str = "",
+    required: str = "",
+    positionals: tuple[int, int] = (0, 0),
+) -> Grammar:
+    return Grammar(
+        frozenset(switches.split()),
+        frozenset(valued.split()),
+        frozenset(file_valued.split()),
+        frozenset(required.split()),
+        positionals[0],
+        positionals[1],
+    )
+
+
+_READ = "--json --jq -q --repo -R"
+# No entry accepts --web, --editor, a pager flag, or interactive input.
+COMMANDS: Mapping[tuple[str, str], Grammar] = {
+    ("pr", "create"): _grammar(
+        switches="--draft -d",
+        valued="--title -t --body -b --base -B --head -H --repo -R",
+        file_valued="--body-file -F",
+        required="--title --base --head",
+    ),
+    ("pr", "comment"): _grammar(
+        valued="--body -b --repo -R", file_valued="--body-file -F", positionals=(1, 1)
+    ),
+    ("pr", "close"): _grammar(valued="--comment -c --repo -R", positionals=(1, 1)),
+    ("pr", "view"): _grammar(switches="--comments -c", valued=_READ, positionals=(0, 1)),
+    ("pr", "list"): _grammar(
+        valued=_READ + " --state -s --limit -L --head -H --base -B --author -A"
+    ),
+    ("pr", "checks"): _grammar(switches="--required", valued=_READ, positionals=(0, 1)),
+    ("pr", "diff"): _grammar(switches="--name-only", valued="--repo -R", positionals=(0, 1)),
+    ("release", "create"): _grammar(
+        switches="--draft -d --verify-tag",
+        valued="--title -t --target --repo -R",
+        file_valued="--notes-file -F",
+        required="--draft --verify-tag --notes-file",
+        positionals=(1, 16),
+    ),
+    ("release", "upload"): _grammar(valued="--repo -R", positionals=(2, 16)),
+    ("release", "view"): _grammar(valued=_READ, positionals=(0, 1)),
+    ("release", "list"): _grammar(valued=_READ + " --limit -L"),
+    ("release", "download"): _grammar(
+        valued="--repo -R --dir -D --pattern -p", positionals=(1, 1)
+    ),
+    ("workflow", "run"): _grammar(
+        valued="--repo -R --ref -r --raw-field -f", required="--ref", positionals=(1, 1)
+    ),
+    ("workflow", "list"): _grammar(valued=_READ + " --limit -L"),
+    ("run", "view"): _grammar(
+        switches="--log --log-failed", valued=_READ + " --job -j --attempt -a",
+        positionals=(1, 1),
+    ),
+    ("run", "list"): _grammar(
+        valued=_READ + " --limit -L --workflow --branch --event --commit"
+    ),
+    ("run", "download"): _grammar(
+        valued="--repo -R --dir -D --name -n --pattern -p", positionals=(1, 1)
+    ),
+    ("repo", "view"): _grammar(valued="--json --jq -q", positionals=(0, 1)),
+}
+# Short and long spellings of the same flag, so `required` can name one.
+ALIASES = {
+    "-t": "--title", "-B": "--base", "-H": "--head", "-d": "--draft",
+    "-F": "--notes-file", "-r": "--ref",
+}
+API_GRAMMAR = _grammar(
+    switches="--paginate --slurp --include -i --silent",
+    valued="--jq -q --template -t --cache --method -X",
+    positionals=(1, 1),
+)
 
 
 class EnvRunner(Protocol):
@@ -111,69 +175,76 @@ class SubprocessEnvRunner:
             return subprocess.CompletedProcess(list(args), 127, "", str(error))
 
 
-def command_problem(args: Sequence[str]) -> str | None:
-    """Accept only allowlisted built-in commands; everything else is refused."""
-    if not args:
-        return "no command given"
-    command = args[0]
-    if command not in ALLOWED_COMMANDS:
-        return f"`{command}` is not an allowed publisher command"
-    subcommands = ALLOWED_COMMANDS[command]
-    if subcommands is None:
-        return api_problem(args[1:])
-    if len(args) < 2 or args[1] not in subcommands:
-        shown = args[1] if len(args) > 1 else ""
-        return f"`{command} {shown}`".rstrip() + " is not an allowed publisher command"
-    return None
-
-
-def api_problem(args: Sequence[str]) -> str | None:
-    """Accept a body-less GET, or one exact write schema; nothing else."""
-    method = "GET"
-    method_given = False
-    body_file: str | None = None
-    endpoints: list[str] = []
+def parse_arguments(
+    label: str, args: Sequence[str], grammar: Grammar
+) -> tuple[dict[str, list[str]], list[str]] | str:
+    """Split arguments by the grammar; any flag outside it is a refusal."""
+    flags: dict[str, list[str]] = {}
+    positionals: list[str] = []
     index = 0
     while index < len(args):
         argument = args[index]
-        if argument in ("-X", "--method", "--input") or argument in API_READ_FLAGS_WITH_VALUE:
-            if index + 1 >= len(args):
-                return f"`api` flag {argument} has no value"
-            value = args[index + 1]
-            if argument in ("-X", "--method"):
-                if method_given:
-                    return "`api` method given more than once"
-                method, method_given = value.upper(), True
-            elif argument == "--input":
-                if body_file is not None or value == "-":
-                    return "`api` body must be one named file"
-                body_file = value
-            index += 2
-        elif argument in API_READ_FLAGS:
+        index += 1
+        if not argument.startswith("-") or argument == "-":
+            if argument == "-":
+                return f"`{label}` does not read standard input"
+            positionals.append(argument)
+            continue
+        if argument in grammar.switches:
+            flags.setdefault(argument, []).append("")
+            continue
+        if argument in grammar.valued or argument in grammar.file_valued:
+            if index >= len(args):
+                return f"`{label}` flag {argument} has no value"
+            value = args[index]
             index += 1
-        elif argument.startswith("-"):
-            return f"`api` flag {argument.split('=', 1)[0]} is not allowed"
-        else:
-            endpoints.append(argument)
-            index += 1
-    if len(endpoints) != 1:
-        return "`api` takes exactly one endpoint"
-    endpoint = endpoints[0].lstrip("/")
+            if argument in grammar.file_valued and (
+                value == "-" or not os.path.isfile(value) or os.path.islink(value)
+            ):
+                return f"`{label}` flag {argument} must name a regular file"
+            flags.setdefault(argument, []).append(value)
+            continue
+        # Joined forms (--flag=value, -Xvalue) and every unknown flag.
+        return f"`{label}` flag {argument.split('=', 1)[0]} is not allowed"
+    if not grammar.min_positionals <= len(positionals) <= grammar.max_positionals:
+        return f"`{label}` has the wrong number of arguments"
+    given = set(flags) | {ALIASES.get(flag, flag) for flag in flags}
+    for needed in sorted(grammar.required):
+        if needed not in given:
+            return f"`{label}` requires {needed}"
+    return flags, positionals
+
+
+def api_problem(args: Sequence[str]) -> str | None:
+    """Accept a GET with no request body on one plain endpoint; nothing else."""
+    parsed = parse_arguments("api", args, API_GRAMMAR)
+    if isinstance(parsed, str):
+        return parsed
+    flags, positionals = parsed
+    methods = flags.get("--method", []) + flags.get("-X", [])
+    if len(methods) > 1 or any(method.upper() != "GET" for method in methods):
+        return "`api` accepts only GET through the publisher CLI"
+    endpoint = positionals[0].lstrip("/")
     if not API_ENDPOINT_RE.fullmatch(endpoint):
         return "`api` endpoint is not a plain repository path"
     path = endpoint.split("?", 1)[0]
     if path == "graphql" or path.startswith("graphql/"):
         return "GraphQL is not available through the publisher CLI"
-    if method == "GET":
-        if body_file is not None:
-            return "`api` GET takes no request body"
-        return None
-    for allowed_method, pattern in API_WRITE_SCHEMAS:
-        if method == allowed_method and pattern.fullmatch(endpoint):
-            if (body_file is None) != (method == "DELETE"):
-                return f"`api` {method} {endpoint} has the wrong request body"
-            return None
-    return f"`api` {method} {path} is not an allowed publisher request"
+    return None
+
+
+def command_problem(args: Sequence[str]) -> str | None:
+    """Accept only commands whose every argument fits an explicit grammar."""
+    if not args:
+        return "no command given"
+    if args[0] == "api":
+        return api_problem(args[1:])
+    if len(args) < 2 or (args[0], args[1]) not in COMMANDS:
+        shown = " ".join(args[:2])
+        return f"`{shown}` is not an allowed publisher command"
+    label = f"{args[0]} {args[1]}"
+    parsed = parse_arguments(label, args[2:], COMMANDS[(args[0], args[1])])
+    return parsed if isinstance(parsed, str) else None
 
 
 def executable_problem(path: str, pinned_sha256: str) -> str | None:
@@ -219,10 +290,26 @@ def select_executable(
 def base_environment(
     ambient: Mapping[str, str], profile: Path
 ) -> dict[str, str]:
-    """Ambient environment with every credential selector replaced."""
-    env = {k: v for k, v in ambient.items() if k not in SCRUBBED_ENVIRONMENT}
-    env["GH_CONFIG_DIR"] = str(profile)
-    env["GH_PROMPT_DISABLED"] = "1"
+    """A minimal environment built from an allowlist, never inherited whole."""
+    env = {name: ambient[name] for name in INHERITED_ENVIRONMENT if name in ambient}
+    env.update(
+        {
+            "PATH": CHILD_PATH,
+            "GH_CONFIG_DIR": str(profile),
+            "GH_PROMPT_DISABLED": "1",
+            "GH_NO_UPDATE_NOTIFIER": "1",
+            "GH_PAGER": INERT_PAGER,
+            "PAGER": INERT_PAGER,
+            "GIT_PAGER": INERT_PAGER,
+            "GH_EDITOR": INERT_EDITOR,
+            "GIT_EDITOR": INERT_EDITOR,
+            "VISUAL": INERT_EDITOR,
+            "EDITOR": INERT_EDITOR,
+            "GH_BROWSER": INERT_EDITOR,
+            "BROWSER": INERT_EDITOR,
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+    )
     return env
 
 

@@ -286,29 +286,42 @@ class ReleaseAssetTests(unittest.TestCase):
         text = (
             "[a](one.md) ![b](two.png) [c](three.md \"title\") [d](<four five.md>)\n"
             "[e][ref] [f][other]\n\n[ref]: six.md\n  [other]: <seven eight.md> 'title'\n"
-            '<a href="nine.md">x</a> <img src=\'ten.png\'> <a href=eleven.md>y</a>\n'
         )
         self.assertEqual(
             sorted(builder.link_targets(text)),
             sorted(
                 ["one.md", "two.png", "three.md", "four five.md", "six.md",
-                 "seven eight.md", "nine.md", "ten.png", "eleven.md"]
+                 "seven eight.md"]
             ),
         )
 
-    def test_html_url_attributes_are_all_link_targets(self) -> None:
-        for attribute in builder.HTML_URL_ATTRIBUTES:
-            with self.subTest(attribute=attribute):
-                self.assertIn(
-                    "../outside.md",
-                    builder.link_targets(f'<x {attribute}="../outside.md">'),
-                )
-        self.assertEqual(
-            sorted(builder.link_targets('<img srcset="a.png 1x, b.png 640w,c.png">')),
-            ["a.png", "b.png", "c.png"],
+    def test_raw_html_is_detected_and_markdown_angle_syntax_is_not(self) -> None:
+        html = (
+            '<a href="x.md">x</a>',
+            "<img src=x.png>",
+            '<meta http-equiv="refresh" content="0; url=../outside.md">',
+            '<p style="background-image:url(../outside.png)">x</p>',
+            '<object data="../outside.bin"></object>',
+            "<!-- comment -->",
+            "</div>",
+            "text\n\n```\ncode\n```\n\n<b>after a closed fence</b>",
+            "`code` then <i>markup</i>",
         )
-        # A custom data-* attribute is not the data URL attribute.
-        self.assertEqual(builder.link_targets('<p data-note="../outside.md">'), [])
+        for text in html:
+            with self.subTest(html=text):
+                self.assertTrue(builder.contains_raw_html(text))
+        markdown = (
+            "plain [link](docs/a.md) and ![image](a.png)",
+            "[angle](<docs/a b.md>) and\n\n[ref]: <docs/a b.md> 'title'",
+            "<https://example.com/x> and <person@example.com>",
+            "a < b and 1 <2",
+            "generic `Vec<T>` in code",
+            "```rust\nfn f<T>(x: Option<T>) {}\n<a href=x>\n```\n",
+            "~~~\n<b>shown literally</b>\n~~~\n",
+        )
+        for text in markdown:
+            with self.subTest(markdown=text):
+                self.assertFalse(builder.contains_raw_html(text))
 
     def test_archive_matching_its_source_and_wheel_verifies(self) -> None:
         _, archive = self._build()
@@ -370,15 +383,9 @@ class ReleaseAssetTests(unittest.TestCase):
             "outside": "[up](../outside.md)",
             "absolute": "[abs](/etc/hosts)",
             "reference": "[up][r]\n\n[r]: ../outside.md",
-            "html": '<a href="../outside.md">up</a>',
             "image": "![up](../outside.md)",
             "titled": '[up](../outside.md "title")',
             "angle": "[up](<../outside.md>)",
-            "object data": '<object data="../outside.md"></object>',
-            "srcset": '<img srcset="docs/local-first-use.md 1x, ../outside.md 2x">',
-            "poster": "<video poster='../outside.md'></video>",
-            "form action": "<form action=../outside.md></form>",
-            "formaction": '<button formaction="../outside.md">go</button>',
         }
         (self.base / "outside.md").write_text("outside\n")
         for label, link in cases.items():
@@ -392,6 +399,24 @@ class ReleaseAssetTests(unittest.TestCase):
                     ):
                         self._build(f"bad-link-{label}")
                     self.assertFalse((self.base / f"bad-link-{label}").exists())
+                finally:
+                    readme.write_text(original)
+
+    def test_packaged_document_with_raw_html_fails_closed(self) -> None:
+        cases = {
+            "anchor": '<a href="docs/local-first-use.md">inside</a>',
+            "meta refresh": '<meta http-equiv="refresh" content="0; url=../outside.md">',
+            "style url": '<p style="background-image:url(../outside.png)">x</p>',
+            "object": '<object data="../outside.bin"></object>',
+        }
+        for label, markup in cases.items():
+            with self.subTest(case=label):
+                readme = self.source / "README.md"
+                original = readme.read_text()
+                readme.write_text(original + f"\n{markup}\n")
+                try:
+                    with self.assertRaisesRegex(builder.BuildError, "contains raw HTML"):
+                        self._build(f"raw-html-{label.replace(' ', '-')}")
                 finally:
                     readme.write_text(original)
 
