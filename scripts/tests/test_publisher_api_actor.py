@@ -40,7 +40,7 @@ class ScriptedRunner:
 def good_context():
     return publisher.PublisherContext(
         hooks_path=".githooks",
-        identity="some one <someone@example.com>",
+        identity="parapet-worker <319884068+parapet-worker@users.noreply.github.com>",
         remote_url="git@github.com:Parapet-Tech/parapet.git",
         ssh_command="ssh -i ~/.ssh/parapet_publisher -o IdentitiesOnly=yes",
     )

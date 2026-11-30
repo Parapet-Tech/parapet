@@ -406,14 +406,15 @@ Before writing ANY fix, ask:
 ## Public Identity Policy (mechanical, enforced)
 
 - Every commit and tag is authored, committed, and tagged as exactly
-  `some one <someone@example.com>`. No other identity, ever. The repo-local
-  git config pins this; do not override it.
+  `parapet-worker <319884068+parapet-worker@users.noreply.github.com>`. No
+  other identity, ever. The repo-local git config pins this; do not override
+  it.
 - Commit messages carry no tool trailers, no session URLs, and no
   Co-Authored-By lines.
 - Merges happen only via `scripts/merge_pr_local.sh` from the publisher
   clone. The GitHub web-UI merge button and `gh pr merge` are forbidden:
   server-side merges are committed by GitHub's noreply identity. External
-  PRs are squash-landed under the anonymous identity; external contributor
+  PRs are squash-landed under the publisher identity; external contributor
   identities are intentionally not preserved.
 - The GitHub CLI has its own credential store, separate from the SSH key git
   pushes with. Add `parapet-worker` once as a second account in `gh`

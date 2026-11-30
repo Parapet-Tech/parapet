@@ -9,15 +9,15 @@
 #   scripts/merge_pr_local.sh <pr-number>            # internal PR, exact fast-forward
 #   scripts/merge_pr_local.sh <pr-number> --squash   # external PR, squash-land
 #
-# Internal PRs (commits already carry the anonymous identity) are landed by
+# Internal PRs (commits already carry the publisher identity) are landed by
 # fast-forwarding the base to the exact reviewed PR head. External
-# PRs are squashed into a single commit under the anonymous identity (their
+# PRs are squashed into a single commit under the publisher identity (their
 # original author identities are intentionally not preserved; policy in
 # AGENTS.md). Closing/commenting on that external PR is a separate publisher-
 # account action; this script will not fall back to the operator's `gh` account.
 #
 # Run from the publisher clone only: hooks must be active and the repo
-# identity must be the anonymous one. Both are verified below. Hygiene is
+# identity must be the publisher one. Both are verified below. Hygiene is
 # checked before the merge, after the merge, and again by the pre-push hook.
 set -eu
 
@@ -35,8 +35,8 @@ python3 "$PUBLISHER_CHECK" --remote origin
     echo "abort: core.hooksPath is not .githooks; run from the publisher clone" >&2
     exit 1
 }
-[ "$(git config user.name) <$(git config user.email)>" = "some one <someone@example.com>" ] || {
-    echo "abort: repo identity is not the anonymous identity" >&2
+[ "$(git config user.name) <$(git config user.email)>" = "parapet-worker <319884068+parapet-worker@users.noreply.github.com>" ] || {
+    echo "abort: repo identity is not the publisher identity" >&2
     exit 1
 }
 [ -z "$(git status --porcelain)" ] || {

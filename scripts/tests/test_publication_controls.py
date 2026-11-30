@@ -39,7 +39,7 @@ class FakeRunner:
 def good_context():
     return publisher.PublisherContext(
         hooks_path=".githooks",
-        identity="some one <someone@example.com>",
+        identity="parapet-worker <319884068+parapet-worker@users.noreply.github.com>",
         remote_url="git@github.com:Parapet-Tech/parapet.git",
         ssh_command="ssh -i ~/.ssh/parapet_publisher -o IdentitiesOnly=yes",
     )
@@ -869,8 +869,8 @@ if args == ["rev-parse", "--show-toplevel"]:
 elif args[:1] == ["config"]:
     values = {
         "core.hooksPath": ".githooks",
-        "user.name": "some one",
-        "user.email": "someone@example.com",
+        "user.name": "parapet-worker",
+        "user.email": "319884068+parapet-worker@users.noreply.github.com",
     }
     print(values.get(args[-1], ""))
 elif args == ["status", "--porcelain"]:
@@ -1040,11 +1040,11 @@ class HygieneRangeTests(unittest.TestCase):
             repo = Path(temp_dir)
             self.run_git(repo, "init", "-b", "main")
             base = self.commit(
-                repo, "base", "some one", "someone@example.com"
+                repo, "base", "parapet-worker", "319884068+parapet-worker@users.noreply.github.com"
             )
             self.run_git(repo, "switch", "-c", "feature")
             clean = self.commit(
-                repo, "clean feature", "some one", "someone@example.com"
+                repo, "clean feature", "parapet-worker", "319884068+parapet-worker@users.noreply.github.com"
             )
 
             merge_base = self.run_git(
@@ -1062,6 +1062,34 @@ class HygieneRangeTests(unittest.TestCase):
                 result = self.hygiene(repo, revision_range)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("author is 'Other <other@example.com>'", result.stdout)
+
+            legacy = self.commit(repo, "legacy identity", "some one", "someone@example.com")
+            self.assertEqual(self.hygiene(repo, f"{dirty}..{legacy}").returncode, 1)
+
+    def test_noreply_blocklist_permits_only_exact_publisher_address(self):
+        spec = importlib.util.spec_from_file_location(
+            "check_public_hygiene_test", ROOT / "scripts" / "check_public_hygiene.py"
+        )
+        assert spec is not None and spec.loader is not None
+        hygiene_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hygiene_mod)
+        noreply_domain = "@" + "users.noreply.github.com"
+        self.assertEqual(
+            hygiene_mod.scan_text(
+                f"parapet-worker <319884068+parapet-worker{noreply_domain}>",
+                "test",
+            ),
+            [],
+        )
+        for bad in (
+            f"12345+someone{noreply_domain}",
+            f"x319884068+parapet-worker{noreply_domain}",
+            f"parapet-worker{noreply_domain}",
+            noreply_domain,
+            f"319884068+parapet-worker{noreply_domain}.evil",
+        ):
+            with self.subTest(bad=bad):
+                self.assertTrue(hygiene_mod.scan_text(bad, "test"))
 
 
 class ReleaseProvenanceControlTests(unittest.TestCase):

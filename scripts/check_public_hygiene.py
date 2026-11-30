@@ -3,7 +3,7 @@
 
 Every commit in the checked range must satisfy:
 
-1. Author and committer are exactly the repo's anonymous identity.
+1. Author and committer are exactly the repo's publisher identity.
 2. The raw commit object carries no embedded signature (gpgsig header).
 3. The message carries no tool trailers, session URLs, or noreply identities,
    and no absolute home-directory path.
@@ -46,13 +46,18 @@ import re
 import subprocess
 import sys
 
-ALLOWED_IDENTITY = "some one <someone@example.com>"
+ALLOWED_IDENTITY = "parapet-worker <319884068+parapet-worker@users.noreply.github.com>"
+ALLOWED_NOREPLY = "319884068+parapet-worker@users.noreply.github.com"
+ALLOWED_NOREPLY_B = ALLOWED_NOREPLY.encode()
+GITHUB_NOREPLY_RE = re.compile(
+    r"[A-Za-z0-9._%+-]*@users\.noreply\.github\.com[A-Za-z0-9._%+-]*"
+)
+GITHUB_NOREPLY_RE_B = re.compile(GITHUB_NOREPLY_RE.pattern.encode())
 
 MESSAGE_BLOCKLIST = [
     re.compile(r"^Claude-Session:", re.M),
     re.compile(r"^Co-Authored-By:", re.M | re.I),
     re.compile(r"claude\.ai", re.I),
-    re.compile(r"@users\.noreply\.github\.com"),
     re.compile(r"noreply@anthropic\.com"),
     re.compile(r"^🤖 Generated with", re.M),
 ]
@@ -63,7 +68,6 @@ CONTENT_BLOCKLIST = [
     r"claude\.ai/code/session_",
     r"Claude-Session:",
     r"Co-Authored-By: Claude",
-    r"@users\.noreply\.github\.com",
     r"MacBook-Pro",
 ]
 
@@ -139,8 +143,28 @@ def load_local_blocklist() -> list[bytes]:
 LOCAL_BLOCKLIST = load_local_blocklist()
 
 
+def has_other_github_noreply(text: str) -> bool:
+    if "@users.noreply.github.com" not in text:
+        return False
+    return any(
+        match.group(0) != ALLOWED_NOREPLY
+        for match in GITHUB_NOREPLY_RE.finditer(text)
+    )
+
+
+def has_other_github_noreply_bytes(data: bytes) -> bool:
+    if b"@users.noreply.github.com" not in data:
+        return False
+    return any(
+        match.group(0) != ALLOWED_NOREPLY_B
+        for match in GITHUB_NOREPLY_RE_B.finditer(data)
+    )
+
+
 def scan_text(text: str, where: str) -> list[str]:
     problems: list[str] = []
+    if has_other_github_noreply(text):
+        problems.append(f"{where} contains a non-publisher GitHub noreply address")
     for pattern in CONTENT_BLOCKLIST_RE:
         if pattern.search(text):
             problems.append(f"{where} matches blocked pattern {pattern.pattern!r}")
@@ -160,6 +184,10 @@ def scan_blob(sha: str, path: str) -> list[str]:
         return [f"blob {sha[:12]} ({path}) exceeds scan size limit; refusing"]
     data = git_bytes("cat-file", "blob", sha)
     problems: list[str] = []
+    if has_other_github_noreply_bytes(data):
+        problems.append(
+            f"blob {sha[:12]} ({path}) contains a non-publisher GitHub noreply address"
+        )
     if PATH_LEAK_B.search(data):
         problems.append(f"blob {sha[:12]} ({path}) contains a home-directory path")
     for pattern in CONTENT_BLOCKLIST_B:

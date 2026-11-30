@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Protocol, Sequence
 
 
-ALLOWED_IDENTITY = "some one <someone@example.com>"
+ALLOWED_IDENTITY = "parapet-worker <319884068+parapet-worker@users.noreply.github.com>"
 EXPECTED_REMOTE = "git@github.com:Parapet-Tech/parapet.git"
 EXPECTED_SSH_ACTOR = "parapet-worker"
 EXPECTED_KEY_BASENAME = "parapet_publisher"
@@ -112,7 +112,7 @@ def validate_context(context: PublisherContext) -> tuple[list[str], SshProbe | N
     if context.hooks_path != ".githooks":
         problems.append("core.hooksPath must be .githooks")
     if context.identity != ALLOWED_IDENTITY:
-        problems.append("repo identity is not the anonymous identity")
+        problems.append("repo identity is not the publisher identity")
     if context.remote_url != EXPECTED_REMOTE:
         problems.append("push remote is not the canonical SSH remote")
 
