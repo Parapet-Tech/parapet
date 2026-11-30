@@ -1,4 +1,4 @@
-"""The publisher context must bind the GitHub CLI actor, not only the SSH key."""
+"""The publisher context separates SSH pushes from the keyring-backed CLI launcher."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ SSH_OK = "Hi parapet-worker! You've successfully authenticated"
 
 
 class ScriptedRunner:
-    """Answers the SSH probe and the API probe independently."""
+    """Answers the SSH probe and the launcher-backed API probe independently."""
 
     def __init__(self, ssh_greeting: str, api_stdout: str, api_code: int = 0):
         self.ssh_greeting = ssh_greeting
@@ -32,7 +32,7 @@ class ScriptedRunner:
 
     def run(self, args):
         self.calls.append(list(args))
-        if Path(args[0]).name == "gh":
+        if Path(args[0]).name == "publisher_gh.sh":
             return subprocess.CompletedProcess(args, self.api_code, self.api_stdout, "")
         return subprocess.CompletedProcess(args, 1, "", self.ssh_greeting)
 
@@ -47,17 +47,23 @@ def good_context():
 
 
 class ApiActorTests(unittest.TestCase):
-    def test_publisher_ssh_and_api_actor_pass(self):
-        runner = ScriptedRunner(SSH_OK, "parapet-worker:319884068\n")
+    def test_push_context_checks_ssh_only_and_ignores_ambient_cli_login(self):
+        # A personal global `gh` login must not block SSH pushes under the
+        # dedicated publisher key.
+        runner = ScriptedRunner(SSH_OK, "a-personal-account:12345\n")
         self.assertEqual(publisher.check_context(good_context(), runner), [])
-        self.assertEqual(len(runner.calls), 2)
+        self.assertEqual(len(runner.calls), 1)
+        self.assertEqual(Path(runner.calls[0][0]).name, "ssh")
 
-    def test_correct_ssh_key_with_personal_cli_account_is_refused(self):
-        # The exact failure this guards: the push is clean, the CLI is not.
+    def test_api_only_probe_passes_for_exact_publisher_actor(self):
+        runner = ScriptedRunner(SSH_OK, "parapet-worker:319884068\n")
+        self.assertIsNone(publisher.verify_api_actor(runner))
+
+    def test_api_only_probe_refuses_personal_account(self):
         runner = ScriptedRunner(SSH_OK, "a-personal-account:12345\n")
         self.assertEqual(
-            publisher.check_context(good_context(), runner),
-            ["GitHub CLI is not acting as parapet-worker"],
+            publisher.verify_api_actor(runner),
+            "publisher GitHub CLI login is not parapet-worker",
         )
 
     def test_matching_login_with_wrong_numeric_id_is_refused(self):
@@ -76,16 +82,16 @@ class ApiActorTests(unittest.TestCase):
                     publisher.verify_api_actor(ScriptedRunner(SSH_OK, stdout))
                 )
 
-    def test_failed_or_missing_cli_fails_closed(self):
+    def test_failed_or_missing_launcher_fails_closed(self):
         for code in (1, 4, 127):
             with self.subTest(code=code):
                 runner = ScriptedRunner(SSH_OK, "parapet-worker:319884068\n", code)
                 self.assertIsNotNone(publisher.verify_api_actor(runner))
 
-    def test_probe_pins_the_public_host(self):
+    def test_api_probe_routes_through_publisher_launcher_not_bare_gh(self):
         probe = list(publisher.API_ACTOR_PROBE)
-        self.assertEqual(probe[:2], ["gh", "api"])
-        self.assertEqual(probe[probe.index("--hostname") + 1], "github.com")
+        self.assertEqual(Path(probe[0]).name, "publisher_gh.sh")
+        self.assertEqual(probe[1:3], ["api", "user"])
 
     def test_missing_executable_is_a_failed_probe(self):
         result = publisher.SubprocessRunner().run(["parapet-no-such-executable"])
@@ -93,12 +99,19 @@ class ApiActorTests(unittest.TestCase):
 
 
 class WiringTests(unittest.TestCase):
-    def test_push_and_landing_paths_run_the_full_context_check(self):
+    def test_push_and_landing_paths_run_context_check_and_lander_uses_publisher_gh(self):
         for relative in (".githooks/pre-push", "scripts/merge_pr_local.sh"):
             with self.subTest(path=relative):
                 text = (ROOT / relative).read_text()
                 self.assertIn("check_publisher_context.py", text)
                 self.assertNotIn("--api-only", text)
+        lander = (ROOT / "scripts" / "merge_pr_local.sh").read_text()
+        commands = "\n".join(
+            line for line in lander.splitlines() if not line.lstrip().startswith("#")
+        )
+        self.assertIn("scripts/publisher_gh.sh", commands)
+        self.assertNotIn("$(gh ", commands)
+        self.assertNotIn("\ngh ", "\n" + commands)
 
     def test_identity_workflow_runs_these_tests(self):
         workflow = (ROOT / ".github" / "workflows" / "identity-guard.yml").read_text()

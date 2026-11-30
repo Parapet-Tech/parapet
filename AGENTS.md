@@ -415,23 +415,29 @@ Before writing ANY fix, ask:
   server-side merges are committed by GitHub's noreply identity. External
   PRs are squash-landed under the anonymous identity; external contributor
   identities are intentionally not preserved.
-- The GitHub CLI has its own credential, separate from the SSH key git
-  pushes with. Every CLI command that creates or changes anything (pull
-  requests, comments, releases, workflow dispatches) runs through
-  `scripts/publisher_gh.sh`. It runs only the CLI executable whose digest the
-  operator pinned for the clone, reads one token from the clone's isolated
-  publisher profile, verifies that exact token is the publisher account, and
-  runs the command with that same token in a minimal environment. It accepts
-  a fixed set of commands with fixed flags: nothing that opens a browser,
-  editor or pager, no merges, deployment approvals, release edits, GraphQL,
-  repository settings, or credential, alias or extension commands, and `api`
-  only for reads. Keep credentials for any other account out of the
-  publisher's environment; the
-  launcher cannot protect against a process that can read them. The pre-push hook
-  and `scripts/merge_pr_local.sh` also refuse when the ambient CLI login is
-  not the publisher, and the Identity Guard workflow fails any pull request
-  that a repository writer or organization member opens under another
-  account, from a branch or from a fork.
+- The GitHub CLI has its own credential store, separate from the SSH key git
+  pushes with. Add `parapet-worker` once as a second account in `gh`
+  (`gh auth login`), stored in the OS keyring, while keeping any personal
+  account active globally for other repositories. Never put tokens in
+  environment variables or on disk. Every CLI command for this repository (pull
+  requests, comments, releases, workflow dispatches, and reads in
+  `scripts/merge_pr_local.sh`) runs through `scripts/publisher_gh.sh`. It runs
+  an owner-only-writable `gh` executable from a fixed install location, writes
+  a token-free `GH_CONFIG_DIR` selector under `<git-common-dir>/gh-parapet`
+  naming only `parapet-worker`, scrubs `GH_TOKEN`/`GITHUB_TOKEN`, verifies live
+  via `/user` that the keyring login resolves to `parapet-worker:319884068`,
+  and runs only a fixed set of commands and flags in a minimal environment:
+  nothing that opens a browser, editor or pager, no merges, deployment
+  approvals, release edits, GraphQL, repository settings, or credential, alias
+  or extension commands, and `api` only for reads. Global `gh auth switch` does
+  not affect the launcher, and `.githooks/pre-push` checks only the SSH
+  publisher context so pushes do not require switching the ambient `gh` login.
+  Use `scripts/check_publisher_context.py --api-only` to verify the publisher
+  CLI keyring login standalone. The Identity Guard workflow fails any pull
+  request that a repository writer or organization member opens under another
+  account, from a branch or from a fork. Keep credentials for other accounts
+  out of untrusted same-user contexts; the launcher cannot protect against a
+  hostile process running as the same OS user.
 - `scripts/check_public_hygiene.py` enforces identity, message, path, and
   content hygiene at commit granularity, including binary blobs.
   `.githooks/pre-push` runs it on every push (activate once per clone:

@@ -114,11 +114,13 @@ class LandingScriptTests(unittest.TestCase):
         self.assertNotIn("git merge --no-ff", commands)
         self.assertIn("git merge --ff-only", commands)
         self.assertIn("check_publisher_context.py", script)
-        self.assertIn("gh pr checks", commands)
+        self.assertIn("scripts/publisher_gh.sh", commands)
+        self.assertIn("pr checks", commands)
         self.assertIn("required_status_checks", commands)
         self.assertIn("waiting for required checks to register", script)
-        self.assertNotIn("gh api --method DELETE", commands)
-        self.assertNotIn("gh api --method PUT", commands)
+        self.assertNotIn("api --method DELETE", commands)
+        self.assertNotIn("api --method PUT", commands)
+        self.assertNotIn("$(gh ", commands)
         self.assertIn("configure the controlled publisher bypass", script)
 
     def test_pre_push_hook_verifies_publisher_context(self):
@@ -880,8 +882,10 @@ elif args[:1] == ["push"] and os.environ.get("PUSH_FAIL") == "1":
 raise SystemExit(0)
 """,
             )
+            fake_scripts = root / "scripts"
+            fake_scripts.mkdir()
             self.write_executable(
-                fake_bin / "gh",
+                fake_scripts / "publisher_gh.sh",
                 """import os
 import sys
 from pathlib import Path
@@ -921,6 +925,13 @@ elif args[:1] == ["api"]:
     elif endpoint.endswith("/protection"):
         print(os.environ["GH_LOCKED"])
 raise SystemExit(0)
+""",
+            )
+            self.write_executable(
+                fake_bin / "gh",
+                """import sys
+print("unexpected bare gh invocation", file=sys.stderr)
+raise SystemExit(99)
 """,
             )
             self.write_executable(fake_bin / "python3", "raise SystemExit(0)\n")

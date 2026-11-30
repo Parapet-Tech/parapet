@@ -18,13 +18,12 @@ EXPECTED_REMOTE = "git@github.com:Parapet-Tech/parapet.git"
 EXPECTED_SSH_ACTOR = "parapet-worker"
 EXPECTED_KEY_BASENAME = "parapet_publisher"
 EXPECTED_API_ACTOR = "parapet-worker:319884068"
-# The GitHub CLI authenticates separately from git's SSH transport. A clean
-# SSH push says nothing about which account `gh` would act as.
+PUBLISHER_GH_LAUNCHER = Path(__file__).resolve().parent / "publisher_gh.sh"
+# Verify the publisher CLI keyring account through scripts/publisher_gh.sh so
+# the operator's global active `gh` login can remain their personal account.
 API_ACTOR_PROBE = (
-    "gh",
+    str(PUBLISHER_GH_LAUNCHER),
     "api",
-    "--hostname",
-    "github.com",
     "user",
     "--jq",
     '.login+":"+(.id|tostring)',
@@ -162,25 +161,30 @@ def verify_ssh_actor(probe: SshProbe, runner: CommandRunner) -> str | None:
 
 
 def verify_api_actor(runner: CommandRunner) -> str | None:
-    """Require the GitHub CLI to act as the publisher, by login and numeric ID."""
+    """Require the publisher CLI launcher to resolve to parapet-worker."""
     result = runner.run(API_ACTOR_PROBE)
     if result.returncode != 0 or result.stdout.strip() != EXPECTED_API_ACTOR:
-        return "GitHub CLI is not acting as parapet-worker"
+        return "publisher GitHub CLI login is not parapet-worker"
     return None
 
 
 def check_context(
     context: PublisherContext, runner: CommandRunner
 ) -> list[str]:
-    """Validate static context before making the live actor probes."""
+    """Validate static git context and the live SSH publisher actor.
+
+    Does not probe the ambient global `gh` login: git pushes authenticate via
+    the dedicated SSH key, while GitHub CLI commands select `parapet-worker`
+    from the OS keyring through `scripts/publisher_gh.sh`.
+    """
     problems, probe = validate_context(context)
     if problems:
         return problems
     if probe is None:
         return ["publisher SSH probe could not be constructed"]
-    for actor_problem in (verify_ssh_actor(probe, runner), verify_api_actor(runner)):
-        if actor_problem:
-            problems.append(actor_problem)
+    actor_problem = verify_ssh_actor(probe, runner)
+    if actor_problem:
+        problems.append(actor_problem)
     return problems
 
 

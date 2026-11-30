@@ -1,11 +1,12 @@
 #!/bin/sh
-# Run a GitHub CLI command bound to the verified publisher token.
+# Run a GitHub CLI command as the verified publisher account from the keyring.
 #
 # git pushes are bound to the publisher by the pre-push hook, but the CLI has
 # its own credential store. Anything it creates (pull requests, comments,
 # releases, workflow dispatches) is attributed to whichever account it used.
 # Route every publisher CLI command through this launcher; see
-# scripts/publisher_gh.py for what it binds and what it refuses.
+# scripts/publisher_gh.py for how it selects `parapet-worker` from the OS
+# keyring without tokens in env and what commands it accepts.
 #
 # This entry point runs nothing from the caller's PATH. It uses shell
 # builtins only, then replaces itself with a fixed interpreter in isolated

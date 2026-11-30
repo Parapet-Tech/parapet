@@ -48,15 +48,27 @@ too abandons the candidate and ships as the next patch version.
 
 ## Publisher CLI
 
-Every GitHub CLI command in this procedure that creates or changes anything
-(the draft release, asset uploads, the workflow dispatches) is run as
+Every GitHub CLI command in this procedure (the draft release, asset uploads,
+workflow dispatches, and `scripts/merge_pr_local.sh`) runs through
 `scripts/publisher_gh.sh <command>`, never as a bare CLI call. The dispatch
 commands printed by `scripts/release_dispatch_inputs.py` are already in that
-form. The launcher needs two things set up once per publisher clone, by the
-operator: the publisher account's CLI login in the clone's isolated profile,
-and the SHA-256 of the installed CLI executable pinned in the clone's local
-git config (re-pinned after a CLI upgrade). It refuses without both. No
-credential for any other account belongs in the publisher's environment.
+form.
+
+One-time machine setup: add `parapet-worker` as a second account in `gh` CLI
+using the OS credential store (keyring), then switch your global default back
+to your personal account if you use one for other repositories:
+
+```sh
+gh auth login --hostname github.com --git-protocol ssh --skip-ssh-key --web
+gh auth switch
+```
+
+No token is placed in environment variables or on disk, and no per-clone CLI
+hash pin is required. `scripts/publisher_gh.sh` maintains a token-free
+`GH_CONFIG_DIR` selector under `<git-common-dir>/gh-parapet` that selects
+`parapet-worker` from the keyring, scrubs `GH_TOKEN`/`GITHUB_TOKEN`, and
+verifies `/user` returns `parapet-worker:319884068` before running the command.
+Verify the setup with `python3 scripts/check_publisher_context.py --api-only`.
 
 ## Version identity
 

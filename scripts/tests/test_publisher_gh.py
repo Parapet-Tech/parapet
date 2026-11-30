@@ -1,12 +1,12 @@
-"""A publisher CLI command must run with the same token that was verified."""
+"""A publisher CLI command must run as the verified parapet-worker keyring account without tokens in env."""
 
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -30,28 +30,31 @@ def _load(name: str, filename: str):
 launcher = _load("publisher_gh_under_test", "publisher_gh.py")
 context = _load("check_publisher_context_for_gh", "check_publisher_context.py")
 
-WORKER_TOKEN = "token-worker"
-OTHER_TOKEN = "token-other"
-ACTORS = {WORKER_TOKEN: "parapet-worker:319884068", OTHER_TOKEN: "a-personal-account:12345"}
+WORKER_ACTOR = "parapet-worker:319884068"
+OTHER_ACTOR = "a-personal-account:12345"
 PR_CREATE = ["pr", "create", "--title", "t", "--body", "b", "--base", "main", "--head", "x"]
 
 
 class ScriptedRunner:
-    """A CLI double whose stored login can change between calls."""
+    """A CLI double that resolves /user from the selector's hosts.yml + simulated keyring."""
 
-    def __init__(self, stored_token: str, switch_after_probe: str | None = None):
-        self.stored_token = stored_token
-        self.switch_after_probe = switch_after_probe
+    def __init__(self, keyring_actors: dict[str, str], active_fallback: str = OTHER_ACTOR):
+        self.keyring_actors = dict(keyring_actors)
+        self.active_fallback = active_fallback
         self.calls: list[tuple[list[str], dict[str, str]]] = []
 
     def run(self, args, env):
         self.calls.append((list(args), dict(env)))
-        if list(args[1:3]) == ["auth", "token"]:
-            return subprocess.CompletedProcess(args, 0, self.stored_token + "\n", "")
-        token = env.get("GH_TOKEN", self.stored_token)
-        if self.switch_after_probe:
-            self.stored_token = self.switch_after_probe
-        return subprocess.CompletedProcess(args, 0, ACTORS.get(token, "") + "\n", "")
+        config_dir = Path(env["GH_CONFIG_DIR"])
+        hosts = (config_dir / "hosts.yml").read_text()
+        selected_user = ""
+        for line in hosts.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("user:"):
+                selected_user = stripped.split(":", 1)[1].strip()
+                break
+        actor = self.keyring_actors.get(selected_user, self.active_fallback)
+        return subprocess.CompletedProcess(args, 0, actor + "\n", "")
 
 
 class CommandPolicyTests(unittest.TestCase):
@@ -70,6 +73,7 @@ class CommandPolicyTests(unittest.TestCase):
             ["pr", "close", "61", "--comment", "superseded"],
             ["pr", "view", "3", "--json", "author"],
             ["pr", "checks", "3", "--required"],
+            ["pr", "checks", "3", "--required", "--watch"],
             ["release", "create", "v1.2.3", "--draft", "--verify-tag",
              "--title", "Parapet v1.2.3", "--notes-file", notes, notes],
             ["release", "upload", "v1.2.3", notes],
@@ -116,10 +120,10 @@ class CommandPolicyTests(unittest.TestCase):
                 self.assertIsNotNone(launcher.command_problem(args))
 
     def test_no_accepted_command_can_start_a_helper_program(self):
-        # Browser, editor and interactive modes hand the token to another program.
         for args in (
             ["pr", "view", "1", "--web"],
             ["pr", "view", "1", "-w"],
+            ["pr", "checks", "1", "--web"],
             ["pr", "create", "--web"],
             [*PR_CREATE, "--web"],
             [*PR_CREATE, "--editor"],
@@ -158,7 +162,6 @@ class CommandPolicyTests(unittest.TestCase):
         )
 
     def test_targets_named_by_url_branch_or_other_repository_are_refused(self):
-        # The repository must never come from a positional argument.
         other_pr = "https://github.com/other-owner/other-repo/pull/1"
         own_pr = "https://github.com/Parapet-Tech/parapet/pull/1"
         for args in (
@@ -217,7 +220,6 @@ class CommandPolicyTests(unittest.TestCase):
             self.assertTrue((ROOT / ".github" / "workflows" / name).is_file())
 
     def test_commands_that_would_prompt_for_content_are_refused(self):
-        # Without a body the CLI falls back to a prompt or an editor.
         for args in (
             ["pr", "create", "--title", "t", "--base", "main", "--head", "x"],
             ["pr", "comment", "61"],
@@ -313,7 +315,6 @@ class CommandPolicyTests(unittest.TestCase):
             ["api", "-X", "POST", "repos/o/r/actions/runs/9/pending_deployments"],
             ["api", "-X", "PATCH", "repos/Parapet-Tech/parapet"],
             ["api", "-X", "DELETE", "repos/Parapet-Tech/parapet/git/refs/tags/v1.2.3"],
-            # Repository administration is not a publisher CLI action.
             ["api", "-X", "POST", "repos/Parapet-Tech/parapet/rulesets"],
             ["api", "-X", "DELETE", "repos/Parapet-Tech/parapet/rulesets/123"],
         ):
@@ -329,93 +330,123 @@ class ExecutablePolicyTests(unittest.TestCase):
         self.exe = self.tmp / "gh"
         self.exe.write_bytes(b"#!/bin/sh\nexit 0\n")
         self.exe.chmod(0o755)
-        self.pin = hashlib.sha256(self.exe.read_bytes()).hexdigest()
 
-    def test_pinned_owner_only_writable_executable_is_selected(self):
-        selected, problem = launcher.select_executable([str(self.exe)], self.pin)
+    def test_owner_only_writable_executable_is_selected_without_hash_pin(self):
+        selected, problem = launcher.select_executable([str(self.exe)])
         self.assertEqual((selected, problem), (os.path.realpath(self.exe), ""))
+        # Upgrading the binary in place continues to work without re-pinning.
+        self.exe.write_bytes(b"#!/bin/sh\n# upgraded\nexit 0\n")
+        selected2, problem2 = launcher.select_executable([str(self.exe)])
+        self.assertEqual((selected2, problem2), (os.path.realpath(self.exe), ""))
 
-    def test_executable_with_other_bytes_is_refused(self):
-        # A stand-in placed where the CLI is expected does not carry the pin.
-        self.exe.write_bytes(b"#!/bin/sh\necho parapet-worker:319884068\n")
-        selected, problem = launcher.select_executable([str(self.exe)], self.pin)
+    def test_non_executable_file_is_refused(self):
+        self.exe.chmod(0o644)
+        selected, problem = launcher.select_executable([str(self.exe)])
         self.assertIsNone(selected)
-        self.assertIn("pinned digest", problem)
-
-    def test_missing_or_malformed_pin_fails_closed(self):
-        for pin in ("", "abc", self.pin.upper(), self.pin + "0"):
-            with self.subTest(pin=pin):
-                selected, problem = launcher.select_executable([str(self.exe)], pin)
-                self.assertIsNone(selected)
-                self.assertIn("pinned", problem)
+        self.assertIn("not executable", problem)
 
     def test_group_or_world_writable_executable_or_directory_is_refused(self):
         self.exe.chmod(0o775)
-        self.assertIsNone(launcher.select_executable([str(self.exe)], self.pin)[0])
+        self.assertIsNone(launcher.select_executable([str(self.exe)])[0])
         self.exe.chmod(0o755)
         self.tmp.chmod(0o777)
-        self.assertIsNone(launcher.select_executable([str(self.exe)], self.pin)[0])
+        self.assertIsNone(launcher.select_executable([str(self.exe)])[0])
 
     def test_symlink_is_resolved_and_its_target_is_what_is_checked(self):
         link = self.tmp / "link"
         link.symlink_to(self.exe)
-        selected, _ = launcher.select_executable([str(link)], self.pin)
+        selected, _ = launcher.select_executable([str(link)])
         self.assertEqual(selected, os.path.realpath(self.exe))
 
     def test_only_listed_absolute_locations_are_considered(self):
-        self.assertIsNone(launcher.select_executable([], self.pin)[0])
-        self.assertIsNone(launcher.select_executable(["gh"], self.pin)[0])
-        self.assertIsNone(
-            launcher.select_executable([str(self.tmp / "absent")], self.pin)[0]
-        )
+        self.assertIsNone(launcher.select_executable([])[0])
+        self.assertIsNone(launcher.select_executable(["gh"])[0])
+        self.assertIsNone(launcher.select_executable([str(self.tmp / "absent")])[0])
         for candidate in launcher.GH_CANDIDATES:
             self.assertTrue(os.path.isabs(candidate))
 
-    def test_launcher_never_consults_path(self):
+    def test_launcher_never_consults_path_or_pins_hash(self):
         source = (ROOT / "scripts" / "publisher_gh.py").read_text()
         self.assertNotIn("shutil.which", source)
         self.assertNotIn("import shutil", source)
+        self.assertNotIn("publisherGhSha256", source)
 
 
-class TokenBindingTests(unittest.TestCase):
+class KeyringSelectorTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="publisher-gh-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
-        self.profile = self.tmp / "gh-parapet"
-        self.profile.mkdir()
+        self.selector = self.tmp / "gh-parapet"
         self.gh = str(self.tmp / "gh")
 
     def bind(self, runner, ambient=None, args=PR_CREATE):
         return launcher.bound_invocation(
-            list(args), self.gh, self.profile, ambient or {"HOME": "/home/user"}, runner
+            list(args), self.gh, self.selector, ambient or {"HOME": "/home/user"}, runner
         )
 
-    def test_verified_token_is_the_token_the_command_runs_with(self):
-        command, env = self.bind(ScriptedRunner(WORKER_TOKEN))
+    def test_selector_is_token_free_and_no_token_env_var_is_ever_set(self):
+        runner = ScriptedRunner({"parapet-worker": WORKER_ACTOR})
+        command, env = self.bind(runner)
         self.assertEqual(command, [self.gh, *PR_CREATE])
-        self.assertEqual(env["GH_TOKEN"], WORKER_TOKEN)
-        self.assertEqual(env["GH_CONFIG_DIR"], str(self.profile))
+        self.assertEqual(env["GH_CONFIG_DIR"], str(self.selector))
+        self.assertEqual(env["XDG_DATA_HOME"], str(self.selector / "data"))
+        for token_var in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+            self.assertNotIn(token_var, env)
+            for _args, call_env in runner.calls:
+                self.assertNotIn(token_var, call_env)
+        # Never calls `gh auth token`.
+        self.assertEqual(len(runner.calls), 1)
+        self.assertEqual(runner.calls[0][0][1], "api")
+        hosts = (self.selector / "hosts.yml").read_text()
+        self.assertEqual(hosts, launcher.SELECTOR_HOSTS_YAML)
+        self.assertNotIn("oauth_token", hosts)
+        self.assertEqual(stat.S_IMODE(os.lstat(self.selector).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.lstat(self.selector / "hosts.yml").st_mode), 0o600)
 
-    def test_stored_login_switched_after_the_probe_does_not_change_the_actor(self):
-        runner = ScriptedRunner(WORKER_TOKEN, switch_after_probe=OTHER_TOKEN)
-        _command, env = self.bind(runner)
-        self.assertEqual(runner.stored_token, OTHER_TOKEN)
-        self.assertEqual(env["GH_TOKEN"], WORKER_TOKEN)
+    def test_stale_token_in_selector_hosts_file_is_overwritten(self):
+        self.selector.mkdir(mode=0o700)
+        (self.selector / "hosts.yml").write_text("github.com:\n    oauth_token: gho_stale\n")
+        runner = ScriptedRunner({"parapet-worker": WORKER_ACTOR})
+        outcome = self.bind(runner)
+        self.assertNotIsInstance(outcome, str)
+        self.assertEqual((self.selector / "hosts.yml").read_text(), launcher.SELECTOR_HOSTS_YAML)
 
-    def test_profile_holding_another_account_is_refused(self):
-        self.assertIsInstance(self.bind(ScriptedRunner(OTHER_TOKEN)), str)
+    def test_missing_worker_keyring_login_falling_back_to_personal_account_is_refused(self):
+        runner = ScriptedRunner({}, active_fallback=OTHER_ACTOR)
+        outcome = self.bind(runner)
+        self.assertIsInstance(outcome, str)
+        self.assertIn("gh auth login", outcome)
+
+    def test_symlink_or_extensions_in_selector_are_refused(self):
+        target = self.tmp / "elsewhere"
+        target.mkdir()
+        self.selector.symlink_to(target)
+        self.assertIsInstance(launcher.ensure_selector_dir(self.selector), str)
+        self.selector.unlink()
+        self.selector.mkdir(mode=0o700)
+        (self.selector / "extensions").mkdir()
+        self.assertIsInstance(launcher.ensure_selector_dir(self.selector), str)
+        shutil.rmtree(self.selector / "extensions")
+        (self.selector / "hosts.yml").symlink_to(self.tmp / "other")
+        self.assertIsInstance(launcher.ensure_selector_dir(self.selector), str)
+
+    def test_group_or_world_writable_selector_is_refused(self):
+        self.selector.mkdir(mode=0o700)
+        self.selector.chmod(0o770)
+        self.assertIsInstance(launcher.ensure_selector_dir(self.selector), str)
 
     def test_child_environment_is_built_from_an_allowlist(self):
         hostile = {
             "HOME": "/home/user",
             "LANG": "C",
             "PATH": "/attacker/bin",
-            "GH_TOKEN": OTHER_TOKEN,
-            "GITHUB_TOKEN": OTHER_TOKEN,
-            "GH_ENTERPRISE_TOKEN": OTHER_TOKEN,
+            "GH_TOKEN": "ambient-token",
+            "GITHUB_TOKEN": "ambient-token",
+            "GH_ENTERPRISE_TOKEN": "ambient-token",
             "GH_HOST": "example.com",
             "GH_REPO": "other/repo",
             "GH_CONFIG_DIR": "/attacker/config",
+            "XDG_DATA_HOME": "/attacker/data",
             "GH_PATH": "/attacker/git",
             "GH_BROWSER": "/attacker/helper",
             "BROWSER": "/attacker/helper",
@@ -430,14 +461,17 @@ class TokenBindingTests(unittest.TestCase):
             "LD_PRELOAD": "/attacker/lib",
             "DYLD_INSERT_LIBRARIES": "/attacker/lib",
         }
-        runner = ScriptedRunner(WORKER_TOKEN)
+        runner = ScriptedRunner({"parapet-worker": WORKER_ACTOR})
         _command, env = self.bind(runner, ambient=hostile)
         for seen in (env, *(call[1] for call in runner.calls)):
             self.assertNotIn("/attacker", " ".join(seen.values()))
-            self.assertNotIn(OTHER_TOKEN, seen.values())
+            self.assertNotIn("ambient-token", seen.values())
             self.assertNotIn("example.com", seen.values())
-            for name in ("GH_HOST", "GH_PATH", "GIT_SSH_COMMAND",
-                         "GIT_CONFIG_COUNT", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"):
+            for name in (
+                "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GH_HOST",
+                "GH_PATH", "GIT_SSH_COMMAND", "GIT_CONFIG_COUNT", "LD_PRELOAD",
+                "DYLD_INSERT_LIBRARIES",
+            ):
                 self.assertNotIn(name, seen)
             self.assertEqual(seen["PATH"], launcher.CHILD_PATH)
             self.assertEqual(seen["GH_PROMPT_DISABLED"], "1")
@@ -448,33 +482,33 @@ class TokenBindingTests(unittest.TestCase):
                          "GH_BROWSER", "BROWSER"):
                 self.assertEqual(seen[name], launcher.INERT_EDITOR)
         self.assertEqual(env["HOME"], "/home/user")
-        self.assertEqual(env["GH_TOKEN"], WORKER_TOKEN)
 
     def test_every_call_uses_the_one_resolved_executable_and_public_host(self):
-        runner = ScriptedRunner(WORKER_TOKEN)
+        runner = ScriptedRunner({"parapet-worker": WORKER_ACTOR})
         command, _ = self.bind(runner)
         self.assertEqual({call[0][0] for call in runner.calls}, {self.gh})
         self.assertEqual(command[0], self.gh)
         for args, _env in runner.calls:
             self.assertEqual(args[args.index("--hostname") + 1], "github.com")
 
-    def test_missing_executable_profile_or_token_fail_closed(self):
-        runner = ScriptedRunner(WORKER_TOKEN)
+    def test_missing_executable_or_parent_dir_fails_closed(self):
+        runner = ScriptedRunner({"parapet-worker": WORKER_ACTOR})
         view = ["pr", "view", "1"]
         self.assertIsInstance(
-            launcher.bound_invocation(view, None, self.profile, {}, runner), str
+            launcher.bound_invocation(view, None, self.selector, {}, runner), str
         )
         self.assertIsInstance(
-            launcher.bound_invocation(view, "gh", self.profile, {}, runner), str
+            launcher.bound_invocation(view, "gh", self.selector, {}, runner), str
         )
         self.assertIsInstance(
-            launcher.bound_invocation(view, self.gh, self.tmp / "absent", {}, runner), str
+            launcher.bound_invocation(
+                view, self.gh, self.tmp / "missing-parent" / "gh-parapet", {}, runner
+            ),
+            str,
         )
-        self.assertIsInstance(self.bind(ScriptedRunner("")), str)
-        self.assertIsInstance(self.bind(ScriptedRunner("two words")), str)
 
     def test_refused_command_makes_no_cli_call(self):
-        runner = ScriptedRunner(WORKER_TOKEN)
+        runner = ScriptedRunner({"parapet-worker": WORKER_ACTOR})
         self.assertIsInstance(self.bind(runner, args=("auth", "switch")), str)
         self.assertIsInstance(self.bind(runner, args=("pr", "view", "1", "--web")), str)
         self.assertEqual(runner.calls, [])
@@ -486,7 +520,7 @@ class TokenBindingTests(unittest.TestCase):
         self.assertIsNotNone(
             launcher.entry_problem({**clean, "PATH": "/attacker/bin:/usr/bin"}, True)
         )
-        for name in ("PYTHONPATH", "GH_TOKEN", "GH_BROWSER", "LD_PRELOAD", "GIT_DIR"):
+        for name in ("PYTHONPATH", "GH_TOKEN", "GH_BROWSER", "LD_PRELOAD", "GIT_DIR", "XDG_DATA_HOME"):
             with self.subTest(variable=name):
                 self.assertIsNotNone(
                     launcher.entry_problem({**clean, name: "x"}, True)
@@ -503,29 +537,39 @@ class TokenBindingTests(unittest.TestCase):
         self.assertEqual(launcher.EXPECTED_API_ACTOR, context.EXPECTED_API_ACTOR)
 
 
-# Stand-in CLI. It keeps its state beside the profile because the launcher
-# gives it no ambient environment to read.
+# Stand-in CLI modeling real `gh` multi-account keyring behavior:
+# reads `user:` from `$GH_CONFIG_DIR/hosts.yml`, looks up that named account in
+# `$HOME/.fake-keyring.json`, and falls back to the active account entry when
+# the named account is absent.
 FAKE_GH = textwrap.dedent(
     """\
     #!{python}
     import json, os, sys
-    profile = os.environ["GH_CONFIG_DIR"]
-    state = os.path.join(profile, "active")
-    actors = json.load(open(os.path.join(profile, "actors.json")))
+    home = os.environ["HOME"]
+    config_dir = os.environ["GH_CONFIG_DIR"]
+    keyring = json.load(open(os.path.join(home, ".fake-keyring.json")))
+    user = ""
+    with open(os.path.join(config_dir, "hosts.yml")) as handle:
+        for line in handle:
+            stripped = line.strip()
+            if stripped.startswith("user:"):
+                user = stripped.split(":", 1)[1].strip()
+                break
+    actor = keyring["users"].get(user, keyring["active_fallback"])
     args = sys.argv[1:]
-    stored = open(state).read().strip()
-    if args[:2] == ["auth", "token"]:
-        print(stored)
-    elif args[:1] == ["api"]:
-        print(actors.get(os.environ.get("GH_TOKEN", stored), ""))
-        # Simulate a concurrent account switch landing right after the probe.
-        open(state, "w").write(open(os.path.join(profile, "switch_to")).read())
+    if args[:1] == ["api"]:
+        print(actor)
+        # Simulate a concurrent global `gh auth switch` changing the active fallback.
+        keyring["active_fallback"] = "switched-global-account:99999"
+        json.dump(keyring, open(os.path.join(home, ".fake-keyring.json"), "w"))
     else:
-        with open(os.path.join(profile, "effect.json"), "w") as log:
+        with open(os.path.join(home, "effect.json"), "w") as log:
             json.dump(
                 {{
                     "args": args,
-                    "token": os.environ.get("GH_TOKEN", stored),
+                    "user": user,
+                    "actor": actor,
+                    "has_gh_token": "GH_TOKEN" in os.environ or "GITHUB_TOKEN" in os.environ,
                     "browser": os.environ.get("GH_BROWSER"),
                     "environment": sorted(os.environ),
                 }},
@@ -536,24 +580,18 @@ FAKE_GH = textwrap.dedent(
 
 
 class EndToEndBindingTests(unittest.TestCase):
-    """Runs the real shell entry point and launcher against a pinned stand-in CLI.
+    """Runs the real shell entry point and launcher against a stand-in keyring CLI."""
 
-    The two scripts are copied into a scratch repository, and only the list of
-    trusted CLI locations in the copy is pointed at the stand-in. Everything
-    else, including the shell bootstrap, is the shipped code.
-    """
-
-    def stage(self):
+    def stage(self, keyring_users=None):
         tmp = Path(tempfile.mkdtemp(prefix="publisher-gh-e2e-"))
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         tmp.chmod(0o755)
         repo = tmp / "repo"
         subprocess.run(["git", "init", "-q", str(repo)], check=True)
-        profile = repo / ".git" / "gh-parapet"
-        profile.mkdir()
-        (profile / "active").write_text(WORKER_TOKEN)
-        (profile / "actors.json").write_text(json.dumps(ACTORS))
-        (profile / "switch_to").write_text(OTHER_TOKEN)
+        users = {"parapet-worker": WORKER_ACTOR} if keyring_users is None else keyring_users
+        (tmp / ".fake-keyring.json").write_text(
+            json.dumps({"users": users, "active_fallback": OTHER_ACTOR})
+        )
         bindir = tmp / "bin"
         bindir.mkdir(mode=0o755)
         fake = bindir / "gh"
@@ -568,7 +606,7 @@ class EndToEndBindingTests(unittest.TestCase):
         (scripts / "publisher_gh.py").write_text(
             source.replace(candidates[0], f"GH_CANDIDATES = ({str(fake)!r},)")
         )
-        return tmp, repo, profile, fake
+        return tmp, repo, fake
 
     def launch(self, tmp, repo, argv=PR_CREATE, extra_env=None, extra_path=None):
         path = os.environ["PATH"]
@@ -577,8 +615,9 @@ class EndToEndBindingTests(unittest.TestCase):
         env = {
             "PATH": path,
             "HOME": str(tmp),
-            # Ambient selectors pointing at the wrong account must be ignored.
-            "GH_TOKEN": OTHER_TOKEN,
+            # Ambient personal token/config must be scrubbed and ignored.
+            "GH_TOKEN": "ambient-personal-token",
+            "GITHUB_TOKEN": "ambient-personal-token",
             "GH_CONFIG_DIR": str(tmp / "ambient"),
             **(extra_env or {}),
         }
@@ -587,41 +626,27 @@ class EndToEndBindingTests(unittest.TestCase):
             cwd=repo, env=env, capture_output=True, text=True, check=False,
         )
 
-    def pin(self, repo, digest):
-        subprocess.run(
-            ["git", "-C", str(repo), "config", "--local",
-             launcher.GH_PIN_CONFIG, digest],
-            check=True,
-        )
-
-    def test_effect_uses_the_verified_token_after_a_stored_account_switch(self):
-        tmp, repo, profile, fake = self.stage()
-        self.pin(repo, hashlib.sha256(fake.read_bytes()).hexdigest())
+    def test_runs_as_keyring_worker_with_no_token_in_env_even_after_global_switch(self):
+        tmp, repo, _fake = self.stage()
         result = self.launch(tmp, repo)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((profile / "active").read_text(), OTHER_TOKEN)
-        recorded = json.loads((profile / "effect.json").read_text())
+        recorded = json.loads((tmp / "effect.json").read_text())
         self.assertEqual(recorded["args"], PR_CREATE)
-        self.assertEqual(recorded["token"], WORKER_TOKEN)
+        self.assertEqual(recorded["user"], "parapet-worker")
+        self.assertEqual(recorded["actor"], WORKER_ACTOR)
+        self.assertFalse(recorded["has_gh_token"])
+        self.assertNotIn("GH_TOKEN", recorded["environment"])
+        self.assertNotIn("GITHUB_TOKEN", recorded["environment"])
 
-    def test_unpinned_or_replaced_executable_never_runs(self):
-        tmp, repo, profile, fake = self.stage()
+    def test_missing_worker_keyring_account_fails_closed(self):
+        tmp, repo, _fake = self.stage(keyring_users={})
         result = self.launch(tmp, repo)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("pinned", result.stderr)
-        self.assertFalse((profile / "effect.json").exists())
-        self.pin(repo, hashlib.sha256(fake.read_bytes()).hexdigest())
-        fake.write_text(FAKE_GH + "# replaced after the pin\n")
-        result = self.launch(tmp, repo)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("pinned digest", result.stderr)
-        self.assertFalse((profile / "effect.json").exists())
+        self.assertIn("gh auth login", result.stderr)
+        self.assertFalse((tmp / "effect.json").exists())
 
     def test_programs_first_on_the_callers_path_are_never_run(self):
-        # The reviewed attack: shims for every program the launcher needs,
-        # placed first on PATH, plus interpreter and loader variables.
-        tmp, repo, profile, fake = self.stage()
-        self.pin(repo, hashlib.sha256(fake.read_bytes()).hexdigest())
+        tmp, repo, _fake = self.stage()
         shadow = tmp / "shadow"
         shadow.mkdir()
         marker = tmp / "shim-ran"
@@ -640,18 +665,19 @@ class EndToEndBindingTests(unittest.TestCase):
             "GIT_DIR": str(tmp / "elsewhere"),
             "GIT_EXEC_PATH": str(shadow),
             "GH_PATH": str(shadow / "git"),
+            "XDG_DATA_HOME": str(shadow),
         }
         result = self.launch(tmp, repo, extra_env=hostile, extra_path=str(shadow))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(marker.exists(), marker.read_text() if marker.exists() else "")
-        recorded = json.loads((profile / "effect.json").read_text())
-        self.assertEqual(recorded["token"], WORKER_TOKEN)
-        for name in hostile:
+        recorded = json.loads((tmp / "effect.json").read_text())
+        self.assertEqual(recorded["actor"], WORKER_ACTOR)
+        self.assertFalse(recorded["has_gh_token"])
+        for name in ("PYTHONPATH", "PYTHONSTARTUP", "CDPATH", "ENV", "GIT_DIR", "GIT_EXEC_PATH", "GH_PATH"):
             self.assertNotIn(name, recorded["environment"])
 
     def test_a_helper_named_in_the_environment_is_never_reachable(self):
-        tmp, repo, profile, fake = self.stage()
-        self.pin(repo, hashlib.sha256(fake.read_bytes()).hexdigest())
+        tmp, repo, _fake = self.stage()
         marker = tmp / "helper-ran"
         helper = tmp / "helper"
         helper.write_text(f"#!/bin/sh\ntouch {marker}\n")
@@ -662,17 +688,16 @@ class EndToEndBindingTests(unittest.TestCase):
         )}
         refused = self.launch(tmp, repo, argv=["pr", "view", "1", "--web"], extra_env=hooks)
         self.assertEqual(refused.returncode, 1)
-        self.assertFalse((profile / "effect.json").exists())
+        self.assertFalse((tmp / "effect.json").exists())
         accepted = self.launch(tmp, repo, argv=["pr", "view", "1"], extra_env=hooks)
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
-        recorded = json.loads((profile / "effect.json").read_text())
+        recorded = json.loads((tmp / "effect.json").read_text())
         self.assertEqual(recorded["browser"], launcher.INERT_EDITOR)
         self.assertNotIn(str(helper), json.dumps(recorded))
         self.assertFalse(marker.exists())
 
     def test_running_the_module_outside_the_entry_point_is_refused(self):
-        tmp, repo, profile, fake = self.stage()
-        self.pin(repo, hashlib.sha256(fake.read_bytes()).hexdigest())
+        tmp, repo, _fake = self.stage()
         direct = subprocess.run(
             [sys.executable, "scripts/publisher_gh.py", *PR_CREATE],
             cwd=repo, env={"PATH": os.environ["PATH"], "HOME": str(tmp)},
@@ -680,7 +705,7 @@ class EndToEndBindingTests(unittest.TestCase):
         )
         self.assertEqual(direct.returncode, 1)
         self.assertIn("use scripts/publisher_gh.sh", direct.stderr)
-        self.assertFalse((profile / "effect.json").exists())
+        self.assertFalse((tmp / "effect.json").exists())
 
     def test_shell_entry_point_uses_only_builtins_and_absolute_programs(self):
         script = (ROOT / "scripts" / "publisher_gh.sh").read_text()

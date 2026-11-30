@@ -27,6 +27,7 @@ MODE="${2:-merge}"
 ROOT=$(git rev-parse --show-toplevel)
 CHECK="$ROOT/scripts/check_public_hygiene.py"
 PUBLISHER_CHECK="$ROOT/scripts/check_publisher_context.py"
+PUBLISHER_GH="$ROOT/scripts/publisher_gh.sh"
 
 python3 "$PUBLISHER_CHECK" --remote origin
 
@@ -43,13 +44,13 @@ python3 "$PUBLISHER_CHECK" --remote origin
     exit 1
 }
 
-BASE=$(gh pr view "$PR" --json baseRefName -q .baseRefName)
-TITLE=$(gh pr view "$PR" --json title -q .title)
-EXPECTED_HEAD=$(gh pr view "$PR" --json headRefOid -q .headRefOid)
-REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner)
+BASE=$("$PUBLISHER_GH" pr view "$PR" --json baseRefName -q .baseRefName)
+TITLE=$("$PUBLISHER_GH" pr view "$PR" --json title -q .title)
+EXPECTED_HEAD=$("$PUBLISHER_GH" pr view "$PR" --json headRefOid -q .headRefOid)
+REPO=$("$PUBLISHER_GH" repo view Parapet-Tech/parapet --json nameWithOwner -q .nameWithOwner)
 
 wait_for_required_check_registration() {
-    if ! required=$(gh api \
+    if ! required=$("$PUBLISHER_GH" api \
         "repos/$REPO/branches/$BASE/protection/required_status_checks" \
         --jq '.contexts[]'); then
         echo "abort: could not read required checks for $BASE" >&2
@@ -73,7 +74,7 @@ EOF
     timeout=${CHECK_WAIT_TIMEOUT_SECONDS:-1800}
     deadline=$(($(date +%s) + timeout))
     while :; do
-        observed=$(gh pr checks "$PR" --required --json name \
+        observed=$("$PUBLISHER_GH" pr checks "$PR" --required --json name \
             --jq '.[].name' 2>/dev/null || true)
         missing=""
         while IFS= read -r context; do
@@ -96,7 +97,7 @@ EOF
 
 # Do not turn a not-yet-green push into a reason to use another landing path.
 wait_for_required_check_registration
-gh pr checks "$PR" --required --watch
+"$PUBLISHER_GH" pr checks "$PR" --required --watch
 
 git checkout "$BASE"
 git pull --ff-only origin "$BASE"
@@ -133,7 +134,7 @@ esac
 # Verify everything about to go out, then push (pre-push hook re-checks).
 python3 "$CHECK" "origin/$BASE..$BASE"
 
-if ! lock_enabled=$(gh api "repos/$REPO/branches/$BASE/protection" \
+if ! lock_enabled=$("$PUBLISHER_GH" api "repos/$REPO/branches/$BASE/protection" \
     --jq '.lock_branch.enabled // false'); then
     echo "abort: could not read branch-lock state for $BASE" >&2
     exit 1

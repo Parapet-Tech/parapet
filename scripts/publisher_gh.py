@@ -1,28 +1,36 @@
 #!/usr/bin/python3 -I
-"""Run one GitHub CLI command bound to the verified publisher token.
+"""Run one GitHub CLI command as the verified publisher account from the keyring.
 
 Start it through `scripts/publisher_gh.sh`. That entry point clears the
 environment, sets a fixed PATH and starts a fixed interpreter in isolated
 mode before any of this code runs; this module refuses to run otherwise.
 
-The CLI authenticates separately from git's SSH transport, and its stored
-login can change between two invocations. Checking the account and then
-running the command as a second, independently authenticated process is an
-observation, not a binding. This launcher therefore:
+The GitHub CLI authenticates separately from git's SSH transport, and its
+subcommands (`pr create`, `release create`, `workflow run`, `api`) do not
+accept a `--user` flag. Rather than requiring tokens in environment variables
+or switching the operator's global active `gh` login, the operator adds
+`parapet-worker` once as a second account in `gh` (`gh auth login`), stored in
+the OS credential store (keyring), and keeps their personal account active for
+other repositories. This launcher then:
 
 1. takes the CLI executable only from a fixed list of install locations
-   (never from PATH), requires it to be a regular file that only its owner
-   can write, and requires its SHA-256 to equal the digest the operator
-   pinned for this clone (`git config --local parapet.publisherGhSha256`);
-2. reads one token from the clone's isolated publisher profile
-   (`<git-common-dir>/gh-parapet`), ignoring the ambient login;
-3. asks the API who that exact token is and requires the publisher account by
-   login and numeric ID;
-4. replaces itself with the requested command, passing that same token as
-   GH_TOKEN, which the CLI prefers over every stored credential.
+   (never from PATH) and requires it and its parent directory to be owned by
+   root or the current user and writable only by their owner;
+2. writes a token-free `GH_CONFIG_DIR` selector under `<git-common-dir>/gh-parapet`
+   naming only `parapet-worker` (with empty aliases and an isolated
+   `XDG_DATA_HOME` so global aliases and extensions are unreachable), while
+   scrubbing `GH_TOKEN` and `GITHUB_TOKEN` from the environment;
+3. asks the API who that keyring login resolves to (`gh api user`) and requires
+   the publisher account by exact login and numeric ID (`parapet-worker:319884068`),
+   which also catches the `gh` quirk of falling back to the active account's
+   legacy keyring entry when `parapet-worker` has not been logged in;
+4. replaces itself (`os.execve`) with the requested command under that same
+   minimal, token-free environment so `gh` reads `parapet-worker`'s token
+   directly from the OS keyring.
 
 Every program in that chain (interpreter, git, CLI) is named by an absolute
-path from a fixed list. Nothing is looked up on the caller's PATH.
+path from a fixed list. Nothing is looked up on the caller's PATH. No token is
+ever read into Python, written to disk, or placed in an environment variable.
 
 Command policy. Each accepted command has an explicit flag grammar (see
 COMMANDS). Nothing that makes the CLI start another program or wait for
@@ -31,26 +39,26 @@ extensions, no credential or configuration commands, and content always
 comes from the command line or a named regular file. Commands act only on
 this repository: a pull request or run is named by number and a release by
 tag, never by URL, the repository is fixed through GH_REPO, and `api` reads
-only this repository's endpoints. The child environment is built from a short allowlist, with
-the pager, editor and browser fixed to inert programs. `api` accepts a GET
-with no request body and never GraphQL. There is no command here that merges,
-approves a deployment, publishes or edits a release, or changes repository
-settings: landing is `scripts/merge_pr_local.sh`, publication is the reviewed
-workflows, environment approval belongs to a human reviewer, and repository
-administration is not a publisher CLI action.
+only this repository's endpoints. The child environment is built from a short
+allowlist, with the pager, editor and browser fixed to inert programs. `api`
+accepts a GET with no request body and never GraphQL. There is no command here
+that merges, approves a deployment, publishes or edits a release, or changes
+repository settings: landing is `scripts/merge_pr_local.sh`, publication is
+the reviewed workflows, environment approval belongs to a human reviewer, and
+repository administration is not a publisher CLI action.
 
-Limits. This binds the actor for commands sent through it, on a machine where
-the pinned executable, the fixed program locations, this script and this
-clone's git config are not attacker-writable. A process running as the same
-OS user can rewrite them, and can call any CLI directly with any credential
-it can read. Making wrong attribution impossible therefore also requires that
-no credential for another account is readable from the publisher's
-environment (a separate OS user, session or container for the publisher).
+Limits. Global `gh auth switch` in another shell does not change which account
+this launcher selects, because `gh` looks up the named `parapet-worker` entry
+in the OS keyring via the selector's `hosts.yml` rather than `~/.config/gh`.
+However, this launcher does not defend against a hostile process running as
+the same OS user: such a process can invoke `gh` directly, rewrite scripts or
+config, or log out `parapet-worker` between the `/user` check and `os.execve`.
+Making wrong attribution impossible against untrusted same-user code requires
+a separate OS user, session, or container without other accounts' credentials.
 """
 
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 import stat
@@ -62,24 +70,41 @@ from typing import Mapping, Protocol, Sequence
 
 
 EXPECTED_API_ACTOR = "parapet-worker:319884068"
+EXPECTED_LOGIN = "parapet-worker"
 REPOSITORY = "Parapet-Tech/parapet"
 HOSTNAME = "github.com"
-PROFILE_DIRNAME = "gh-parapet"
+SELECTOR_DIRNAME = "gh-parapet"
+# Token-free selector: tells `gh` to look up `parapet-worker` in the OS keyring.
+SELECTOR_HOSTS_YAML = (
+    f"{HOSTNAME}:\n"
+    "    git_protocol: ssh\n"
+    f"    user: {EXPECTED_LOGIN}\n"
+    "    users:\n"
+    f"        {EXPECTED_LOGIN}:\n"
+)
+SELECTOR_CONFIG_YAML = (
+    'version: "1"\n'
+    "git_protocol: ssh\n"
+    "prompt: disabled\n"
+    "pager: cat\n"
+    "editor: false\n"
+    "browser: false\n"
+    "aliases: {}\n"
+)
 # Operator-managed install locations. PATH is never consulted.
 GH_CANDIDATES = ("/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh")
 GIT_CANDIDATES = ("/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git")
-GH_PIN_CONFIG = "parapet.publisherGhSha256"
 # The only ambient variables the entry point passes and the CLI receives.
 INHERITED_ENVIRONMENT = ("HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TERM")
 CHILD_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
-SELECTOR_PREFIXES = ("PYTHON", "GH_", "GITHUB_", "GIT_", "LD_", "DYLD_", "SSH_")
+SELECTOR_PREFIXES = ("PYTHON", "GH_", "GITHUB_", "GIT_", "LD_", "DYLD_", "SSH_", "XDG_")
 INERT_PAGER = "cat"
 INERT_EDITOR = "false"
 RELEASE_WORKFLOWS = frozenset(
     {"py-sdk-wheels.yml", "py-sdk-publish.yml", "github-release-publish.yml"}
 )
 API_ENDPOINT_RE = re.compile(r"[A-Za-z0-9_.\-/]+(?:\?[A-Za-z0-9_.\-=&%+,:]*)?")
-# The only endpoints outside this repository: who the token is.
+# The only endpoints outside this repository: who the active keyring login is.
 API_GLOBAL_READS = frozenset({"user", "users/parapet-worker"})
 # How a positional argument may name its target. A pull request or run is a
 # plain number and a release is a plain tag, so the repository always comes
@@ -153,7 +178,7 @@ COMMANDS: Mapping[tuple, Grammar] = {
         valued=_READ + " --state -s --limit -L --head -H --base -B --author -A"
     ),
     ("pr", "checks"): _grammar(
-        switches="--required", valued=_READ, positionals=(1, 1), first="number"
+        switches="--required --watch", valued=_READ, positionals=(1, 1), first="number"
     ),
     ("pr", "diff"): _grammar(
         switches="--name-only", valued="--repo -R", positionals=(1, 1), first="number"
@@ -308,13 +333,8 @@ def command_problem(args: Sequence[str]):
     return None
 
 
-def executable_problem(path: str, pinned_sha256: str):
-    """Require a regular, owner-only-writable file with the pinned digest."""
-    if not re.fullmatch(r"[0-9a-f]{64}", pinned_sha256):
-        return (
-            "no CLI digest is pinned for this clone; the operator sets "
-            f"`git config --local {GH_PIN_CONFIG} <sha256 of the CLI executable>`"
-        )
+def executable_problem(path: str):
+    """Require a regular, executable, owner-only-writable file."""
     try:
         resolved = os.path.realpath(path)
         for location in (resolved, os.path.dirname(resolved)):
@@ -323,36 +343,96 @@ def executable_problem(path: str, pinned_sha256: str):
                 return "the CLI executable is not owned by root or this user"
             if status.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
                 return "the CLI executable is writable by other users"
-        if not stat.S_ISREG(os.stat(resolved).st_mode):
+        exe_status = os.stat(resolved)
+        if not stat.S_ISREG(exe_status.st_mode):
             return "the CLI executable is not a regular file"
-        with open(resolved, "rb") as handle:
-            digest = hashlib.sha256(handle.read()).hexdigest()
+        if not os.access(resolved, os.X_OK):
+            return "the CLI executable is not executable"
     except OSError:
         return "the CLI executable cannot be read"
-    if digest != pinned_sha256:
-        return "the CLI executable does not match the pinned digest"
     return None
 
 
-def select_executable(candidates: Sequence[str], pinned_sha256: str):
+def select_executable(candidates: Sequence[str]):
     """The first installed candidate, fully resolved, or why none qualifies."""
     for candidate in candidates:
         if not os.path.isabs(candidate) or not os.path.exists(candidate):
             continue
-        problem = executable_problem(candidate, pinned_sha256)
+        problem = executable_problem(candidate)
         if problem:
             return None, problem
         return os.path.realpath(candidate), ""
     return None, "the GitHub CLI executable was not found in a trusted location"
 
 
-def base_environment(ambient: Mapping[str, str], profile: Path) -> dict:
-    """A minimal environment built from an allowlist, never inherited whole."""
+def _ensure_private_dir(path: Path, label: str):
+    if path.is_symlink():
+        return f"{label} must not be a symlink"
+    try:
+        if not path.exists():
+            os.mkdir(path, 0o700)
+            os.chmod(path, 0o700)
+        status = os.lstat(path)
+    except OSError:
+        return f"{label} could not be created"
+    if not stat.S_ISDIR(status.st_mode):
+        return f"{label} is not a directory"
+    if status.st_uid != os.geteuid():
+        return f"{label} is not owned by this user"
+    if status.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return f"{label} is writable by other users"
+    return None
+
+
+def _write_private_file(path: Path, content: str, label: str):
+    if path.is_symlink():
+        return f"{label} must not be a symlink"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, content.encode("utf-8"))
+        finally:
+            os.close(fd)
+    except OSError:
+        return f"{label} could not be written"
+    return None
+
+
+def ensure_selector_dir(selector_dir: Path):
+    """Write the token-free `GH_CONFIG_DIR` selector naming only parapet-worker."""
+    if not selector_dir.parent.is_dir():
+        return "could not locate git common directory for publisher CLI selector"
+    problem = _ensure_private_dir(selector_dir, "publisher CLI selector")
+    if problem:
+        return problem
+    if os.path.lexists(selector_dir / "extensions"):
+        return "publisher CLI selector must not contain extensions"
+    data_dir = selector_dir / "data"
+    problem = _ensure_private_dir(data_dir, "publisher CLI data directory")
+    if problem:
+        return problem
+    if os.path.lexists(data_dir / "gh" / "extensions"):
+        return "publisher CLI data directory must not contain extensions"
+    problem = _write_private_file(
+        selector_dir / "hosts.yml", SELECTOR_HOSTS_YAML, "publisher hosts.yml"
+    )
+    if problem:
+        return problem
+    return _write_private_file(
+        selector_dir / "config.yml", SELECTOR_CONFIG_YAML, "publisher config.yml"
+    )
+
+
+def base_environment(ambient: Mapping[str, str], selector_dir: Path) -> dict:
+    """A minimal, token-free environment built from an allowlist."""
     env = {name: ambient[name] for name in INHERITED_ENVIRONMENT if name in ambient}
     env.update(
         {
             "PATH": CHILD_PATH,
-            "GH_CONFIG_DIR": str(profile),
+            "GH_CONFIG_DIR": str(selector_dir),
+            "XDG_DATA_HOME": str(selector_dir / "data"),
             # Every command targets this repository, whatever the working
             # directory's remotes say.
             "GH_REPO": REPOSITORY,
@@ -373,49 +453,41 @@ def base_environment(ambient: Mapping[str, str], profile: Path) -> dict:
     return env
 
 
-def read_token(gh: str, env: Mapping[str, str], runner: EnvRunner):
-    result = runner.run([gh, "auth", "token", "--hostname", HOSTNAME], env)
-    token = result.stdout.strip()
-    if result.returncode != 0 or not token or any(c.isspace() for c in token):
-        return None
-    return token
-
-
-def token_actor_problem(gh: str, token: str, env: Mapping[str, str], runner: EnvRunner):
-    """Require that this exact token is the publisher, by login and numeric ID."""
-    probe_env = {**env, "GH_TOKEN": token}
+def actor_problem(gh: str, env: Mapping[str, str], runner: EnvRunner):
+    """Require the keyring account selected by GH_CONFIG_DIR to be parapet-worker."""
     result = runner.run(
         [gh, "api", "--hostname", HOSTNAME, "user", "--jq", '.login+":"+(.id|tostring)'],
-        probe_env,
+        env,
     )
     if result.returncode != 0 or result.stdout.strip() != EXPECTED_API_ACTOR:
-        return "the publisher profile token is not the parapet-worker account"
+        return (
+            "GitHub CLI keyring login for parapet-worker is missing or invalid; "
+            "add parapet-worker with `gh auth login`"
+        )
     return None
 
 
 def bound_invocation(
     args: Sequence[str],
     gh,
-    profile: Path,
+    selector_dir: Path,
     ambient: Mapping[str, str],
     runner: EnvRunner,
 ):
-    """Return the exact argv and environment to execute, or a refusal."""
+    """Return the exact argv and token-free environment to execute, or a refusal."""
     problem = command_problem(args)
     if problem:
         return problem
     if not gh or not os.path.isabs(gh):
         return "the GitHub CLI executable was not found"
-    if not profile.is_dir():
-        return "this clone has no isolated publisher CLI profile"
-    env = base_environment(ambient, profile)
-    token = read_token(gh, env, runner)
-    if token is None:
-        return "the publisher profile holds no usable token"
-    problem = token_actor_problem(gh, token, env, runner)
+    problem = ensure_selector_dir(selector_dir)
     if problem:
         return problem
-    return [gh, *args], {**env, "GH_TOKEN": token}
+    env = base_environment(ambient, selector_dir)
+    problem = actor_problem(gh, env, runner)
+    if problem:
+        return problem
+    return [gh, *args], env
 
 
 def entry_problem(ambient: Mapping[str, str], isolated: bool):
@@ -460,18 +532,16 @@ def main(argv: Sequence[str], candidates: Sequence[str] = GH_CANDIDATES) -> int:
     )
     if problem:
         return refuse(problem)
+    gh, executable_refusal = select_executable(candidates)
+    if gh is None:
+        return refuse(executable_refusal)
     git = trusted_git()
     git_env = {name: os.environ[name] for name in INHERITED_ENVIRONMENT if name in os.environ}
     git_env["PATH"] = CHILD_PATH
-    gh, executable_refusal = select_executable(
-        candidates, git_value(git, git_env, "config", "--local", "--get", GH_PIN_CONFIG)
-    )
-    if gh is None:
-        return refuse(executable_refusal)
     common = git_value(git, git_env, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    profile = Path(common) / PROFILE_DIRNAME if common else Path(os.devnull)
+    selector_dir = Path(common) / SELECTOR_DIRNAME if common else Path(os.devnull)
     outcome = bound_invocation(
-        list(argv), gh, profile, os.environ, SubprocessEnvRunner()
+        list(argv), gh, selector_dir, os.environ, SubprocessEnvRunner()
     )
     if isinstance(outcome, str):
         return refuse(outcome)
