@@ -296,6 +296,20 @@ class ReleaseAssetTests(unittest.TestCase):
             ),
         )
 
+    def test_html_url_attributes_are_all_link_targets(self) -> None:
+        for attribute in builder.HTML_URL_ATTRIBUTES:
+            with self.subTest(attribute=attribute):
+                self.assertIn(
+                    "../outside.md",
+                    builder.link_targets(f'<x {attribute}="../outside.md">'),
+                )
+        self.assertEqual(
+            sorted(builder.link_targets('<img srcset="a.png 1x, b.png 640w,c.png">')),
+            ["a.png", "b.png", "c.png"],
+        )
+        # A custom data-* attribute is not the data URL attribute.
+        self.assertEqual(builder.link_targets('<p data-note="../outside.md">'), [])
+
     def test_archive_matching_its_source_and_wheel_verifies(self) -> None:
         _, archive = self._build()
         builder.verify_archive_matches_source(LAYOUT, self.source, self.wheel, archive)
@@ -360,6 +374,11 @@ class ReleaseAssetTests(unittest.TestCase):
             "image": "![up](../outside.md)",
             "titled": '[up](../outside.md "title")',
             "angle": "[up](<../outside.md>)",
+            "object data": '<object data="../outside.md"></object>',
+            "srcset": '<img srcset="docs/local-first-use.md 1x, ../outside.md 2x">',
+            "poster": "<video poster='../outside.md'></video>",
+            "form action": "<form action=../outside.md></form>",
+            "formaction": '<button formaction="../outside.md">go</button>',
         }
         (self.base / "outside.md").write_text("outside\n")
         for label, link in cases.items():

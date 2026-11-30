@@ -46,6 +46,18 @@ frozen from the candidate until both publications are done. A fix to a
 release workflow during that window is also a new commit on `main`, so it
 too abandons the candidate and ships as the next patch version.
 
+## Publisher CLI
+
+Every GitHub CLI command in this procedure that creates or changes anything
+(the draft release, asset uploads, the workflow dispatches) is run as
+`scripts/publisher_gh.sh <command>`, never as a bare CLI call. The dispatch
+commands printed by `scripts/release_dispatch_inputs.py` are already in that
+form. The launcher needs two things set up once per publisher clone, by the
+operator: the publisher account's CLI login in the clone's isolated profile,
+and the SHA-256 of the installed CLI executable pinned in the clone's local
+git config (re-pinned after a CLI upgrade). It refuses without both. No
+credential for any other account belongs in the publisher's environment.
+
 ## Version identity
 
 `X.Y.Z` is three non-negative integers without leading zeros. The tag is

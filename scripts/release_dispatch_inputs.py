@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Compute the reviewed inputs for one release workflow dispatch.
 
-Prints every input the workflow binds, then the exact `gh workflow run`
-command. It never dispatches, pushes, tags, or edits anything: each hash is
+Prints every input the workflow binds, then the exact dispatch command,
+rendered through `scripts/publisher_gh.sh` so it can only run as the verified
+publisher account. It never dispatches, pushes, tags, or edits anything: each hash is
 recomputed with the same definition the workflow verifies, so a reviewer can
 compare the printed values before the dispatch is made by hand.
 
@@ -409,11 +410,16 @@ def github_release_inputs(
     }
 
 
+PUBLISHER_CLI = "scripts/publisher_gh.sh"
+
+
 def render_command(
     repository: str, workflow: WorkflowSpec, inputs: dict[str, str]
 ) -> str:
     """The exact dispatch, with the authorization left for the operator to type."""
-    args = ["gh", "workflow", "run", workflow.filename, "--repo", repository,
+    # Rendered through the publisher launcher, never a bare CLI call: the
+    # dispatch must be made by the verified publisher token.
+    args = [PUBLISHER_CLI, "workflow", "run", workflow.filename, "--repo", repository,
             "--ref", CONTROL_BRANCH]
     for name, value in inputs.items():
         args.extend(["-f", f"{name}={value}"])

@@ -53,16 +53,26 @@ EXPECTED_DIRS = (
 CHECKSUM_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
 # Every form a packaged document can use to point at another file: inline
 # links and images (with an optional title or angle brackets), reference
-# definitions, and HTML href/src attributes.
+# definitions, and every URL-bearing HTML attribute.
 LINK_TARGET_RES = (
     re.compile(r"\]\(\s*<([^>\n]*)>[^)\n]*\)"),
     re.compile(r"\]\(\s*([^<)\s][^)\s]*)[^)\n]*\)"),
     re.compile(r"^[ ]{0,3}\[[^\]\n]+\]:\s*<([^>\n]*)>", re.MULTILINE),
     re.compile(r"^[ ]{0,3}\[[^\]\n]+\]:\s*([^<\s]\S*)", re.MULTILINE),
-    re.compile(r"""\b(?:href|src)\s*=\s*"([^"\n]*)\"""", re.IGNORECASE),
-    re.compile(r"""\b(?:href|src)\s*=\s*'([^'\n]*)'""", re.IGNORECASE),
-    re.compile(r"""\b(?:href|src)\s*=\s*([^\s"'>]+)""", re.IGNORECASE),
 )
+HTML_URL_ATTRIBUTES = (
+    "href", "src", "srcset", "imagesrcset", "poster", "data", "action",
+    "formaction", "cite", "background", "longdesc", "manifest", "usemap",
+    "ping", "icon", "archive", "codebase", "classid", "profile", "xlink:href",
+)
+_HTML_ATTRIBUTE = r"(?<![\w:.-])(" + "|".join(HTML_URL_ATTRIBUTES) + r")\s*=\s*"
+HTML_TARGET_RES = (
+    re.compile(_HTML_ATTRIBUTE + r'"([^"]*)"', re.IGNORECASE),
+    re.compile(_HTML_ATTRIBUTE + r"'([^']*)'", re.IGNORECASE),
+    re.compile(_HTML_ATTRIBUTE + r"""([^\s"'>]+)""", re.IGNORECASE),
+)
+# Attributes whose value is a list of URLs, not one URL.
+HTML_URL_LIST_ATTRIBUTES = {"srcset": ",", "imagesrcset": ",", "ping": None, "archive": None}
 EXTERNAL_LINK_PREFIXES = ("https://", "http://", "mailto:")
 
 
@@ -295,11 +305,23 @@ def verify_evaluator_dir(layout: EvaluatorLayout, root: Path) -> None:
 
 
 def link_targets(text: str) -> list[str]:
-    """Every link, image, reference-definition and HTML target in a document."""
+    """Every link, image, reference-definition and HTML URL target in a document."""
     targets: list[str] = []
     for pattern in LINK_TARGET_RES:
         targets.extend(match.strip() for match in pattern.findall(text))
-    return targets
+    for pattern in HTML_TARGET_RES:
+        for attribute, value in pattern.findall(text):
+            name = attribute.lower()
+            if name not in HTML_URL_LIST_ATTRIBUTES:
+                targets.append(value.strip())
+                continue
+            # A URL list: each entry is a URL, optionally followed by a
+            # descriptor such as `2x` or `640w`.
+            for entry in value.split(HTML_URL_LIST_ATTRIBUTES[name]):
+                words = entry.split()
+                if words:
+                    targets.append(words[0])
+    return [target for target in targets if target]
 
 
 def verify_link_closure(root: Path) -> None:

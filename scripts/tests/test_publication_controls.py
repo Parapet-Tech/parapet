@@ -1081,6 +1081,16 @@ class ReleaseProvenanceControlTests(unittest.TestCase):
             tag_branch,
         )
 
+    def test_required_check_keeps_the_author_guard_and_runs_every_control_test(self):
+        workflow = self.text("identity-guard.yml")
+        self.assertIn("Refuse pull requests from a trusted account", workflow)
+        for module in (
+            "test_publication_controls", "test_publisher_api_actor",
+            "test_publisher_gh", "test_release_assets", "test_release_dispatch_inputs",
+        ):
+            with self.subTest(module=module):
+                self.assertIn(f"scripts.tests.{module}", workflow)
+
     def test_evaluator_rebuild_and_pypi_check_precede_the_public_effect(self):
         workflow = self.text("github-release-publish.yml")
         manifest = workflow.index("Verify exact detached manifest and asset bytes")

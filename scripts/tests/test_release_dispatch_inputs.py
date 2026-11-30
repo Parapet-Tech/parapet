@@ -530,12 +530,23 @@ class ReportTests(unittest.TestCase):
         command = report.strip().splitlines()[-1]
         self.assertEqual(
             shlex.split(command),
-            ["gh", "workflow", "run", "py-sdk-publish.yml", "--repo", "example/repo",
+            ["scripts/publisher_gh.sh", "workflow", "run", "py-sdk-publish.yml",
+             "--repo", "example/repo",
              "--ref", "main", "-f", f"tag={TAG}", "-f", f"expected_commit={COMMIT}",
              "-f", "authorization=$PARAPET_RELEASE_AUTHORIZATION"],
         )
         self.assertIn('-f "authorization=$PARAPET_RELEASE_AUTHORIZATION"', command)
         self.assertNotIn("PUBLISH PYPI", command)
+        # The official dispatch path goes through the actor-bound launcher,
+        # and the launcher accepts exactly this command.
+        launcher_spec = importlib.util.spec_from_file_location(
+            "publisher_gh_for_dispatch", ROOT / "scripts" / "publisher_gh.py"
+        )
+        assert launcher_spec is not None and launcher_spec.loader is not None
+        launcher = importlib.util.module_from_spec(launcher_spec)
+        sys.modules[launcher_spec.name] = launcher
+        launcher_spec.loader.exec_module(launcher)
+        self.assertIsNone(launcher.command_problem(shlex.split(command)[1:]))
         self.assertIn("# Not dispatched.", report)
         self.assertIn(f"expected_commit={COMMIT}\n", report)
 
