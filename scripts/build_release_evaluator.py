@@ -61,19 +61,40 @@ LINK_TARGET_RES = (
     re.compile(r"^[ ]{0,3}\[[^\]\n]+\]:\s*<([^>\n]*)>", re.MULTILINE),
     re.compile(r"^[ ]{0,3}\[[^\]\n]+\]:\s*([^<\s]\S*)", re.MULTILINE),
 )
-# Text a Markdown renderer shows literally, where `<` is not markup.
-FENCED_CODE_RE = re.compile(
-    r"^[ ]{0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^[ ]{0,3}\1[`~]*[ ]*$|\Z)",
-    re.MULTILINE | re.DOTALL,
-)
-INLINE_CODE_RE = re.compile(r"(`+)(?!`).+?(?<!`)\1(?!`)", re.DOTALL)
-# Angle brackets that are Markdown syntax, not HTML: bracketed link
-# destinations, and autolinks to an absolute URI or an e-mail address.
-ANGLE_DESTINATION_RE = re.compile(r"(\]\(\s*|^[ ]{0,3}\[[^\]\n]+\]:\s*)<[^>\n]*>", re.MULTILINE)
+# Angle brackets. Whether `<x ...>` is markup depends on Markdown context
+# that regular expressions cannot follow (escapes, fences, nesting), so the
+# rule ignores context: wherever it appears, text that opens like a tag must
+# be either an autolink to an absolute URI or e-mail address, or a bare
+# placeholder such as `<venv>`: one name, no attributes, not an HTML, SVG or
+# MathML element. Anything else is refused, including inside code examples.
+TAG_OPENER_RE = re.compile(r"<(?=[A-Za-z/!?])")
+PLACEHOLDER_RE = re.compile(r"<([A-Za-z][A-Za-z0-9_\-]*)>")
 AUTOLINK_RE = re.compile(
-    r"<(?:[A-Za-z][A-Za-z0-9+.\-]{1,31}:[^\s<>]*|[^\s<>@]+@[^\s<>@]+)>"
+    r"<(?:[A-Za-z][A-Za-z0-9+.\-]{1,31}://[^\s<>]*|[^\s<>@/\"'=]+@[^\s<>@/\"'=]+)>"
 )
-RAW_HTML_RE = re.compile(r"<[A-Za-z/!?]")
+MARKUP_ELEMENT_NAMES = frozenset(
+    """
+    a abbr acronym address applet area article aside audio b base basefont bdi
+    bdo bgsound big blink blockquote body br button canvas caption center cite
+    code col colgroup command content data datalist dd del details dfn dialog
+    dir div dl dt element em embed fieldset figcaption figure font footer form
+    frame frameset h1 h2 h3 h4 h5 h6 head header hgroup hr html i iframe image
+    img input ins isindex kbd keygen label legend li link listing main map mark
+    marquee math menu menuitem meta meter multicol nav nextid nobr noembed
+    noframes noscript object ol optgroup option output p param picture
+    plaintext portal pre progress q rb rp rt rtc ruby s samp script search
+    section select shadow slot small source spacer span strike strong style sub
+    summary sup svg table tbody td template textarea tfoot th thead time title
+    tr track tt u ul var video wbr xmp
+    animate animatemotion animatetransform circle clippath defs desc ellipse
+    feblend fecolormatrix fecomposite feflood fegaussianblur feimage femerge
+    feoffset filter foreignobject g line lineargradient marker mask metadata
+    mpath path pattern polygon polyline radialgradient rect set stop switch
+    symbol text textpath tspan use view
+    annotation maction mfrac mi mn mo mrow ms mspace msqrt mstyle msub msup
+    mtable mtd mtext mtr semantics
+    """.split()
+)
 EXTERNAL_LINK_PREFIXES = ("https://", "http://", "mailto:")
 
 
@@ -314,12 +335,17 @@ def link_targets(text: str) -> list[str]:
 
 
 def contains_raw_html(text: str) -> bool:
-    """True when a document has markup a renderer would treat as HTML."""
-    rendered = FENCED_CODE_RE.sub("", text)
-    rendered = INLINE_CODE_RE.sub("", rendered)
-    rendered = ANGLE_DESTINATION_RE.sub("", rendered)
-    rendered = AUTOLINK_RE.sub("", rendered)
-    return RAW_HTML_RE.search(rendered) is not None
+    """True when any angle bracket opens something other than an autolink or
+    a bare non-element placeholder. Deliberately ignores Markdown context."""
+    for opener in TAG_OPENER_RE.finditer(text):
+        position = opener.start()
+        if AUTOLINK_RE.match(text, position):
+            continue
+        placeholder = PLACEHOLDER_RE.match(text, position)
+        if placeholder and placeholder.group(1).lower() not in MARKUP_ELEMENT_NAMES:
+            continue
+        return True
+    return False
 
 
 def verify_link_closure(root: Path) -> None:

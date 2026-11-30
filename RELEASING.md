@@ -89,7 +89,8 @@ Open one pull request that:
    has only the evaluator archive. Every relative link in them (inline
    links and images, and reference definitions) must resolve inside the
    archive, and they must contain no raw HTML, or the evaluator build
-   refuses.
+   refuses. Angle brackets are allowed only for autolinks and for bare
+   placeholders such as `<venv>`, including inside code examples.
 
 The pull request builds all five wheels in CI. Land it with
 `scripts/merge_pr_local.sh` once it is reviewed and green. The resulting

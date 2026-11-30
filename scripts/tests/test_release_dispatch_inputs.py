@@ -526,12 +526,12 @@ class ReportTests(unittest.TestCase):
     def test_command_is_exact_and_leaves_the_authorization_to_the_operator(self):
         inputs = {"tag": TAG, "expected_commit": COMMIT}
         workflow = dispatch.WORKFLOWS["pypi"]
-        report = dispatch.render_report("example/repo", workflow, NAMES, inputs)
+        report = dispatch.render_report("Parapet-Tech/parapet", workflow, NAMES, inputs)
         command = report.strip().splitlines()[-1]
         self.assertEqual(
             shlex.split(command),
             ["scripts/publisher_gh.sh", "workflow", "run", "py-sdk-publish.yml",
-             "--repo", "example/repo",
+             "--repo", "Parapet-Tech/parapet",
              "--ref", "main", "-f", f"tag={TAG}", "-f", f"expected_commit={COMMIT}",
              "-f", "authorization=$PARAPET_RELEASE_AUTHORIZATION"],
         )

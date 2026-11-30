@@ -284,19 +284,17 @@ class ReleaseAssetTests(unittest.TestCase):
 
     def test_link_targets_cover_every_document_link_form(self) -> None:
         text = (
-            "[a](one.md) ![b](two.png) [c](three.md \"title\") [d](<four five.md>)\n"
-            "[e][ref] [f][other]\n\n[ref]: six.md\n  [other]: <seven eight.md> 'title'\n"
+            "[a](one.md) ![b](two.png) [c](three.md \"title\") [d](<./four five.md>)\n"
+            "[e][ref] [f][other]\n\n[ref]: six.md\n  [other]: <./seven eight.md> 'title'\n"
         )
         self.assertEqual(
             sorted(builder.link_targets(text)),
-            sorted(
-                ["one.md", "two.png", "three.md", "four five.md", "six.md",
-                 "seven eight.md"]
-            ),
+            sorted(["one.md", "two.png", "three.md", "./four five.md", "six.md",
+                    "./seven eight.md"]),
         )
 
-    def test_raw_html_is_detected_and_markdown_angle_syntax_is_not(self) -> None:
-        html = (
+    def test_tag_like_text_is_refused_wherever_it_appears(self) -> None:
+        refused = (
             '<a href="x.md">x</a>',
             "<img src=x.png>",
             '<meta http-equiv="refresh" content="0; url=../outside.md">',
@@ -304,23 +302,33 @@ class ReleaseAssetTests(unittest.TestCase):
             '<object data="../outside.bin"></object>',
             "<!-- comment -->",
             "</div>",
-            "text\n\n```\ncode\n```\n\n<b>after a closed fence</b>",
-            "`code` then <i>markup</i>",
+            "<?php x ?>",
+            # Bare element names carry no attributes but are still markup.
+            "<script>", "<style>", "<base>", "<SVG>", "<a>",
+            # Context cannot excuse it: escaped backticks are not a code span,
+            # and a link destination needs a link.
+            '\\`<meta http-equiv="refresh" content="0; url=../outside.md">\\`',
+            '](<meta http-equiv="refresh" content="0; url=../outside.md">)',
+            "`<b>inline code</b>`",
+            "```\n<b>fenced code</b>\n```\n",
+            "[angle](<docs/a b.md>)",
+            "<placeholder with spaces>",
+            "<name attr=1>",
+            "<javascript:alert(1)>",
         )
-        for text in html:
-            with self.subTest(html=text):
+        for text in refused:
+            with self.subTest(refused=text):
                 self.assertTrue(builder.contains_raw_html(text))
-        markdown = (
+        accepted = (
             "plain [link](docs/a.md) and ![image](a.png)",
-            "[angle](<docs/a b.md>) and\n\n[ref]: <docs/a b.md> 'title'",
             "<https://example.com/x> and <person@example.com>",
-            "a < b and 1 <2",
-            "generic `Vec<T>` in code",
-            "```rust\nfn f<T>(x: Option<T>) {}\n<a href=x>\n```\n",
-            "~~~\n<b>shown literally</b>\n~~~\n",
+            "a < b and 1 <2 and x <= y",
+            "python3 -m venv <venv> && <venv>/bin/python -m pip install <path-to-parapet-wheel>",
+            "effective_raw: <score>\nthreshold: <threshold>\nrun_id: <run-id> <model_id>",
+            "generic `Vec<T>` and fn f<T>(x: Option<T>) {}",
         )
-        for text in markdown:
-            with self.subTest(markdown=text):
+        for text in accepted:
+            with self.subTest(accepted=text):
                 self.assertFalse(builder.contains_raw_html(text))
 
     def test_archive_matching_its_source_and_wheel_verifies(self) -> None:
@@ -386,6 +394,7 @@ class ReleaseAssetTests(unittest.TestCase):
             "image": "![up](../outside.md)",
             "titled": '[up](../outside.md "title")',
             "angle": "[up](<../outside.md>)",
+            "angle reference": "[up][r]\n\n[r]: <../outside.md>",
         }
         (self.base / "outside.md").write_text("outside\n")
         for label, link in cases.items():
@@ -408,6 +417,9 @@ class ReleaseAssetTests(unittest.TestCase):
             "meta refresh": '<meta http-equiv="refresh" content="0; url=../outside.md">',
             "style url": '<p style="background-image:url(../outside.png)">x</p>',
             "object": '<object data="../outside.bin"></object>',
+            "escaped backticks": '\\`<meta http-equiv="refresh" content="0; url=../outside.md">\\`',
+            "orphan destination": '](<meta http-equiv="refresh" content="0; url=../outside.md">)',
+            "bare element": "<style>",
         }
         for label, markup in cases.items():
             with self.subTest(case=label):

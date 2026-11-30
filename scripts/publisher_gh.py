@@ -1,5 +1,9 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 """Run one GitHub CLI command bound to the verified publisher token.
+
+Start it through `scripts/publisher_gh.sh`. That entry point clears the
+environment, sets a fixed PATH and starts a fixed interpreter in isolated
+mode before any of this code runs; this module refuses to run otherwise.
 
 The CLI authenticates separately from git's SSH transport, and its stored
 login can change between two invocations. Checking the account and then
@@ -17,25 +21,29 @@ observation, not a binding. This launcher therefore:
 4. replaces itself with the requested command, passing that same token as
    GH_TOKEN, which the CLI prefers over every stored credential.
 
+Every program in that chain (interpreter, git, CLI) is named by an absolute
+path from a fixed list. Nothing is looked up on the caller's PATH.
+
 Command policy. Each accepted command has an explicit flag grammar (see
-COMMANDS). Nothing that makes the CLI start another program is accepted: no
-browser, editor or pager modes, no aliases or extensions, no credential or
-configuration commands. The child environment is built from a short allowlist
-rather than inherited, so no helper selector or credential variable reaches
-the CLI, and the pager and editor are fixed to inert programs. `api` accepts a
-GET with no request body and never GraphQL. There is no command here that
-merges, approves a deployment, publishes or edits a release, or changes
-repository settings: landing is `scripts/merge_pr_local.sh`, publication is
-the reviewed workflows, environment approval belongs to a human reviewer, and
-repository administration is not a publisher CLI action.
+COMMANDS). Nothing that makes the CLI start another program or wait for
+input is accepted: no browser, editor or pager modes, no aliases or
+extensions, no credential or configuration commands, and content always
+comes from the command line or a named regular file. Commands act only on
+this repository. The child environment is built from a short allowlist, with
+the pager, editor and browser fixed to inert programs. `api` accepts a GET
+with no request body and never GraphQL. There is no command here that merges,
+approves a deployment, publishes or edits a release, or changes repository
+settings: landing is `scripts/merge_pr_local.sh`, publication is the reviewed
+workflows, environment approval belongs to a human reviewer, and repository
+administration is not a publisher CLI action.
 
 Limits. This binds the actor for commands sent through it, on a machine where
-the pinned executable and this clone's git config are not attacker-writable.
-A process running as the same OS user can rewrite either, and can call any
-CLI directly with any credential it can read. Making wrong attribution
-impossible therefore also requires that no credential for another account is
-readable from the publisher's environment (a separate OS user, session or
-container for the publisher).
+the pinned executable, the fixed program locations, this script and this
+clone's git config are not attacker-writable. A process running as the same
+OS user can rewrite them, and can call any CLI directly with any credential
+it can read. Making wrong attribution impossible therefore also requires that
+no credential for another account is readable from the publisher's
+environment (a separate OS user, session or container for the publisher).
 """
 
 from __future__ import annotations
@@ -52,28 +60,38 @@ from typing import Mapping, Protocol, Sequence
 
 
 EXPECTED_API_ACTOR = "parapet-worker:319884068"
+REPOSITORY = "Parapet-Tech/parapet"
 HOSTNAME = "github.com"
 PROFILE_DIRNAME = "gh-parapet"
 # Operator-managed install locations. PATH is never consulted.
 GH_CANDIDATES = ("/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh")
+GIT_CANDIDATES = ("/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git")
 GH_PIN_CONFIG = "parapet.publisherGhSha256"
-# The only ambient variables the CLI receives. Everything else, including
-# every credential, host, browser, editor and pager selector, is dropped.
+# The only ambient variables the entry point passes and the CLI receives.
 INHERITED_ENVIRONMENT = ("HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TERM")
 CHILD_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+SELECTOR_PREFIXES = ("PYTHON", "GH_", "GITHUB_", "GIT_", "LD_", "DYLD_", "SSH_")
 INERT_PAGER = "cat"
 INERT_EDITOR = "false"
+RELEASE_WORKFLOWS = frozenset(
+    {"py-sdk-wheels.yml", "py-sdk-publish.yml", "github-release-publish.yml"}
+)
 API_ENDPOINT_RE = re.compile(r"[A-Za-z0-9_.\-/{}]+(?:\?[A-Za-z0-9_.\-=&%+,:]*)?")
 
 
 @dataclass(frozen=True)
 class Grammar:
-    """What one command accepts: switches, valued flags, and required flags."""
+    """What one command accepts.
 
-    switches: frozenset[str] = frozenset()
-    valued: frozenset[str] = frozenset()
-    file_valued: frozenset[str] = frozenset()
-    required: frozenset[str] = frozenset()
+    `required` is a tuple of groups; at least one spelling from every group
+    must be present, so a group can name a flag's short and long form or a
+    set of alternatives such as body or body file.
+    """
+
+    switches: frozenset = frozenset()
+    valued: frozenset = frozenset()
+    file_valued: frozenset = frozenset()
+    required: tuple = ()
     min_positionals: int = 0
     max_positionals: int = 0
 
@@ -83,29 +101,31 @@ def _grammar(
     valued: str = "",
     file_valued: str = "",
     required: str = "",
-    positionals: tuple[int, int] = (0, 0),
+    positionals: tuple = (0, 0),
 ) -> Grammar:
     return Grammar(
         frozenset(switches.split()),
         frozenset(valued.split()),
         frozenset(file_valued.split()),
-        frozenset(required.split()),
+        tuple(frozenset(group.split("|")) for group in required.split()),
         positionals[0],
         positionals[1],
     )
 
 
 _READ = "--json --jq -q --repo -R"
+_BODY = "--body|-b|--body-file|-F"
 # No entry accepts --web, --editor, a pager flag, or interactive input.
-COMMANDS: Mapping[tuple[str, str], Grammar] = {
+COMMANDS: Mapping[tuple, Grammar] = {
     ("pr", "create"): _grammar(
         switches="--draft -d",
         valued="--title -t --body -b --base -B --head -H --repo -R",
         file_valued="--body-file -F",
-        required="--title --base --head",
+        required=f"--title|-t --base|-B --head|-H {_BODY}",
     ),
     ("pr", "comment"): _grammar(
-        valued="--body -b --repo -R", file_valued="--body-file -F", positionals=(1, 1)
+        valued="--body -b --repo -R", file_valued="--body-file -F",
+        required=_BODY, positionals=(1, 1),
     ),
     ("pr", "close"): _grammar(valued="--comment -c --repo -R", positionals=(1, 1)),
     ("pr", "view"): _grammar(switches="--comments -c", valued=_READ, positionals=(0, 1)),
@@ -118,7 +138,7 @@ COMMANDS: Mapping[tuple[str, str], Grammar] = {
         switches="--draft -d --verify-tag",
         valued="--title -t --target --repo -R",
         file_valued="--notes-file -F",
-        required="--draft --verify-tag --notes-file",
+        required="--draft|-d --verify-tag --notes-file|-F",
         positionals=(1, 16),
     ),
     ("release", "upload"): _grammar(valued="--repo -R", positionals=(2, 16)),
@@ -128,7 +148,8 @@ COMMANDS: Mapping[tuple[str, str], Grammar] = {
         valued="--repo -R --dir -D --pattern -p", positionals=(1, 1)
     ),
     ("workflow", "run"): _grammar(
-        valued="--repo -R --ref -r --raw-field -f", required="--ref", positionals=(1, 1)
+        valued="--repo -R --ref -r --raw-field -f", required="--ref|-r",
+        positionals=(1, 1),
     ),
     ("workflow", "list"): _grammar(valued=_READ + " --limit -L"),
     ("run", "view"): _grammar(
@@ -143,11 +164,6 @@ COMMANDS: Mapping[tuple[str, str], Grammar] = {
     ),
     ("repo", "view"): _grammar(valued="--json --jq -q", positionals=(0, 1)),
 }
-# Short and long spellings of the same flag, so `required` can name one.
-ALIASES = {
-    "-t": "--title", "-B": "--base", "-H": "--head", "-d": "--draft",
-    "-F": "--notes-file", "-r": "--ref",
-}
 API_GRAMMAR = _grammar(
     switches="--paginate --slurp --include -i --silent",
     valued="--jq -q --template -t --cache --method -X",
@@ -160,13 +176,13 @@ class EnvRunner(Protocol):
 
     def run(
         self, args: Sequence[str], env: Mapping[str, str]
-    ) -> subprocess.CompletedProcess[str]: ...
+    ) -> subprocess.CompletedProcess: ...
 
 
 class SubprocessEnvRunner:
     def run(
         self, args: Sequence[str], env: Mapping[str, str]
-    ) -> subprocess.CompletedProcess[str]:
+    ) -> subprocess.CompletedProcess:
         try:
             return subprocess.run(
                 list(args), env=dict(env), capture_output=True, text=True, check=False
@@ -175,19 +191,17 @@ class SubprocessEnvRunner:
             return subprocess.CompletedProcess(list(args), 127, "", str(error))
 
 
-def parse_arguments(
-    label: str, args: Sequence[str], grammar: Grammar
-) -> tuple[dict[str, list[str]], list[str]] | str:
-    """Split arguments by the grammar; any flag outside it is a refusal."""
-    flags: dict[str, list[str]] = {}
-    positionals: list[str] = []
+def parse_arguments(label: str, args: Sequence[str], grammar: Grammar):
+    """Split arguments by the grammar; return (flags, positionals) or a refusal."""
+    flags: dict = {}
+    positionals: list = []
     index = 0
     while index < len(args):
         argument = args[index]
         index += 1
-        if not argument.startswith("-") or argument == "-":
-            if argument == "-":
-                return f"`{label}` does not read standard input"
+        if argument == "-":
+            return f"`{label}` does not read standard input"
+        if not argument.startswith("-"):
             positionals.append(argument)
             continue
         if argument in grammar.switches:
@@ -208,14 +222,16 @@ def parse_arguments(
         return f"`{label}` flag {argument.split('=', 1)[0]} is not allowed"
     if not grammar.min_positionals <= len(positionals) <= grammar.max_positionals:
         return f"`{label}` has the wrong number of arguments"
-    given = set(flags) | {ALIASES.get(flag, flag) for flag in flags}
-    for needed in sorted(grammar.required):
-        if needed not in given:
-            return f"`{label}` requires {needed}"
+    for group in grammar.required:
+        if not group & set(flags):
+            return f"`{label}` requires {' or '.join(sorted(group))}"
+    for spelling in ("--repo", "-R"):
+        if any(value != REPOSITORY for value in flags.get(spelling, [])):
+            return f"`{label}` acts only on {REPOSITORY}"
     return flags, positionals
 
 
-def api_problem(args: Sequence[str]) -> str | None:
+def api_problem(args: Sequence[str]):
     """Accept a GET with no request body on one plain endpoint; nothing else."""
     parsed = parse_arguments("api", args, API_GRAMMAR)
     if isinstance(parsed, str):
@@ -233,7 +249,7 @@ def api_problem(args: Sequence[str]) -> str | None:
     return None
 
 
-def command_problem(args: Sequence[str]) -> str | None:
+def command_problem(args: Sequence[str]):
     """Accept only commands whose every argument fits an explicit grammar."""
     if not args:
         return "no command given"
@@ -244,10 +260,14 @@ def command_problem(args: Sequence[str]) -> str | None:
         return f"`{shown}` is not an allowed publisher command"
     label = f"{args[0]} {args[1]}"
     parsed = parse_arguments(label, args[2:], COMMANDS[(args[0], args[1])])
-    return parsed if isinstance(parsed, str) else None
+    if isinstance(parsed, str):
+        return parsed
+    if label == "workflow run" and parsed[1][0] not in RELEASE_WORKFLOWS:
+        return "`workflow run` dispatches only the release workflows"
+    return None
 
 
-def executable_problem(path: str, pinned_sha256: str) -> str | None:
+def executable_problem(path: str, pinned_sha256: str):
     """Require a regular, owner-only-writable file with the pinned digest."""
     if not re.fullmatch(r"[0-9a-f]{64}", pinned_sha256):
         return (
@@ -255,7 +275,7 @@ def executable_problem(path: str, pinned_sha256: str) -> str | None:
             f"`git config --local {GH_PIN_CONFIG} <sha256 of the CLI executable>`"
         )
     try:
-        resolved = os.path.realpath(path, strict=True)
+        resolved = os.path.realpath(path)
         for location in (resolved, os.path.dirname(resolved)):
             status = os.stat(location)
             if status.st_uid not in (0, os.geteuid()):
@@ -273,9 +293,7 @@ def executable_problem(path: str, pinned_sha256: str) -> str | None:
     return None
 
 
-def select_executable(
-    candidates: Sequence[str], pinned_sha256: str
-) -> tuple[str | None, str]:
+def select_executable(candidates: Sequence[str], pinned_sha256: str):
     """The first installed candidate, fully resolved, or why none qualifies."""
     for candidate in candidates:
         if not os.path.isabs(candidate) or not os.path.exists(candidate):
@@ -287,9 +305,7 @@ def select_executable(
     return None, "the GitHub CLI executable was not found in a trusted location"
 
 
-def base_environment(
-    ambient: Mapping[str, str], profile: Path
-) -> dict[str, str]:
+def base_environment(ambient: Mapping[str, str], profile: Path) -> dict:
     """A minimal environment built from an allowlist, never inherited whole."""
     env = {name: ambient[name] for name in INHERITED_ENVIRONMENT if name in ambient}
     env.update(
@@ -313,7 +329,7 @@ def base_environment(
     return env
 
 
-def read_token(gh: str, env: Mapping[str, str], runner: EnvRunner) -> str | None:
+def read_token(gh: str, env: Mapping[str, str], runner: EnvRunner):
     result = runner.run([gh, "auth", "token", "--hostname", HOSTNAME], env)
     token = result.stdout.strip()
     if result.returncode != 0 or not token or any(c.isspace() for c in token):
@@ -321,9 +337,7 @@ def read_token(gh: str, env: Mapping[str, str], runner: EnvRunner) -> str | None
     return token
 
 
-def token_actor_problem(
-    gh: str, token: str, env: Mapping[str, str], runner: EnvRunner
-) -> str | None:
+def token_actor_problem(gh: str, token: str, env: Mapping[str, str], runner: EnvRunner):
     """Require that this exact token is the publisher, by login and numeric ID."""
     probe_env = {**env, "GH_TOKEN": token}
     result = runner.run(
@@ -337,11 +351,11 @@ def token_actor_problem(
 
 def bound_invocation(
     args: Sequence[str],
-    gh: str | None,
+    gh,
     profile: Path,
     ambient: Mapping[str, str],
     runner: EnvRunner,
-) -> tuple[list[str], dict[str, str]] | str:
+):
     """Return the exact argv and environment to execute, or a refusal."""
     problem = command_problem(args)
     if problem:
@@ -360,38 +374,63 @@ def bound_invocation(
     return [gh, *args], {**env, "GH_TOKEN": token}
 
 
-def publisher_profile() -> Path:
-    result = subprocess.run(
-        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
-        capture_output=True, text=True, check=False,
-    )
-    if result.returncode != 0 or not result.stdout.strip():
-        return Path(os.devnull)
-    return Path(result.stdout.strip()) / PROFILE_DIRNAME
+def entry_problem(ambient: Mapping[str, str], isolated: bool):
+    """Refuse unless started the way scripts/publisher_gh.sh starts it."""
+    if not isolated:
+        return "the interpreter is not in isolated mode; use scripts/publisher_gh.sh"
+    # The entry point passes a fixed PATH and a handful of plain variables.
+    # A platform interpreter shim may add toolchain variables of its own, so
+    # the test is for the selector families that must never be present.
+    unexpected = [name for name in ambient if name.startswith(SELECTOR_PREFIXES)]
+    if unexpected or ambient.get("PATH") != CHILD_PATH:
+        return "the environment was not cleared; use scripts/publisher_gh.sh"
+    return None
 
 
-def pinned_digest() -> str:
-    result = subprocess.run(
-        ["git", "config", "--local", "--get", GH_PIN_CONFIG],
-        capture_output=True, text=True, check=False,
-    )
+def trusted_git(candidates: Sequence[str] = GIT_CANDIDATES):
+    for candidate in candidates:
+        if os.path.isabs(candidate) and os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def git_value(git, env: Mapping[str, str], *args: str) -> str:
+    if git is None:
+        return ""
+    try:
+        result = subprocess.run(
+            [git, *args], env=dict(env), capture_output=True, text=True, check=False
+        )
+    except OSError:
+        return ""
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
 def main(argv: Sequence[str], candidates: Sequence[str] = GH_CANDIDATES) -> int:
-    problem = command_problem(list(argv))
-    gh, executable_refusal = (None, "") if problem else select_executable(
-        candidates, pinned_digest()
-    )
-    if problem or gh is None:
-        print(f"publisher gh: REFUSED: {problem or executable_refusal}", file=sys.stderr)
+    def refuse(reason: str) -> int:
+        print(f"publisher gh: REFUSED: {reason}", file=sys.stderr)
         return 1
+
+    problem = entry_problem(os.environ, bool(sys.flags.isolated)) or command_problem(
+        list(argv)
+    )
+    if problem:
+        return refuse(problem)
+    git = trusted_git()
+    git_env = {name: os.environ[name] for name in INHERITED_ENVIRONMENT if name in os.environ}
+    git_env["PATH"] = CHILD_PATH
+    gh, executable_refusal = select_executable(
+        candidates, git_value(git, git_env, "config", "--local", "--get", GH_PIN_CONFIG)
+    )
+    if gh is None:
+        return refuse(executable_refusal)
+    common = git_value(git, git_env, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    profile = Path(common) / PROFILE_DIRNAME if common else Path(os.devnull)
     outcome = bound_invocation(
-        list(argv), gh, publisher_profile(), os.environ, SubprocessEnvRunner()
+        list(argv), gh, profile, os.environ, SubprocessEnvRunner()
     )
     if isinstance(outcome, str):
-        print(f"publisher gh: REFUSED: {outcome}", file=sys.stderr)
-        return 1
+        return refuse(outcome)
     command, env = outcome
     os.execve(command[0], command, env)
     return 1  # unreachable
