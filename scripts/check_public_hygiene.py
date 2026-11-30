@@ -49,10 +49,18 @@ import sys
 ALLOWED_IDENTITY = "parapet-worker <319884068+parapet-worker@users.noreply.github.com>"
 ALLOWED_NOREPLY = "319884068+parapet-worker@users.noreply.github.com"
 ALLOWED_NOREPLY_B = ALLOWED_NOREPLY.encode()
+NOREPLY_DOMAIN = "@users.noreply.github.com"
+NOREPLY_DOMAIN_B = NOREPLY_DOMAIN.encode()
+# Match any non-delimiter token (including non-ASCII / UTF-8 adjacent chars)
+# around a case-insensitive GitHub noreply domain.
 GITHUB_NOREPLY_RE = re.compile(
-    r"[A-Za-z0-9._%+-]*@users\.noreply\.github\.com[A-Za-z0-9._%+-]*"
+    r"""[^\s<>()\[\]{}"'`,;:]*@users\.noreply\.github\.com[^\s<>()\[\]{}"'`,;:]*""",
+    re.IGNORECASE,
 )
-GITHUB_NOREPLY_RE_B = re.compile(GITHUB_NOREPLY_RE.pattern.encode())
+GITHUB_NOREPLY_RE_B = re.compile(
+    rb"""[^\x00-\x20<>()\[\]{}"'`,;:]*@users\.noreply\.github\.com[^\x00-\x20<>()\[\]{}"'`,;:]*""",
+    re.IGNORECASE,
+)
 
 MESSAGE_BLOCKLIST = [
     re.compile(r"^Claude-Session:", re.M),
@@ -122,21 +130,38 @@ def git_bytes(*args: str) -> bytes:
 
 
 def load_local_blocklist() -> list[bytes]:
-    path = os.environ.get("HYGIENE_BLOCKLIST")
-    if not path:
+    explicit = "HYGIENE_BLOCKLIST" in os.environ
+    path = os.environ.get("HYGIENE_BLOCKLIST", "")
+    if explicit:
+        if not path or not os.path.isfile(path):
+            print(
+                f"public hygiene: ERROR: HYGIENE_BLOCKLIST path is missing or not a file: {path!r}",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+    else:
         try:
             top = git("rev-parse", "--show-toplevel").strip()
             path = os.path.join(top, ".hygiene-blocklist.local")
         except subprocess.CalledProcessError:
             path = ".hygiene-blocklist.local"
-    if not os.path.isfile(path):
-        return []
+        if not os.path.isfile(path):
+            return []
     literals: list[bytes] = []
-    with open(path, "rb") as fh:
-        for raw in fh:
-            entry = raw.strip()
-            if entry and not entry.startswith(b"#"):
-                literals.append(entry)
+    try:
+        with open(path, "rb") as fh:
+            for raw in fh:
+                entry = raw.strip()
+                if entry and not entry.startswith(b"#"):
+                    literals.append(entry)
+    except OSError as error:
+        if explicit:
+            print(
+                f"public hygiene: ERROR: HYGIENE_BLOCKLIST could not be read: {error}",
+                file=sys.stderr,
+            )
+            raise SystemExit(1) from error
+        raise
     return literals
 
 
@@ -144,7 +169,7 @@ LOCAL_BLOCKLIST = load_local_blocklist()
 
 
 def has_other_github_noreply(text: str) -> bool:
-    if "@users.noreply.github.com" not in text:
+    if NOREPLY_DOMAIN not in text.lower():
         return False
     return any(
         match.group(0) != ALLOWED_NOREPLY
@@ -153,7 +178,7 @@ def has_other_github_noreply(text: str) -> bool:
 
 
 def has_other_github_noreply_bytes(data: bytes) -> bool:
-    if b"@users.noreply.github.com" not in data:
+    if NOREPLY_DOMAIN_B not in data.lower():
         return False
     return any(
         match.group(0) != ALLOWED_NOREPLY_B

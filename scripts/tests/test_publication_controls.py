@@ -1074,12 +1074,14 @@ class HygieneRangeTests(unittest.TestCase):
         hygiene_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(hygiene_mod)
         noreply_domain = "@" + "users.noreply.github.com"
+        mixed_domain = "@" + "Users.Noreply.GitHub.Com"
+        allowed = f"319884068+parapet-worker{noreply_domain}"
         self.assertEqual(
-            hygiene_mod.scan_text(
-                f"parapet-worker <319884068+parapet-worker{noreply_domain}>",
-                "test",
-            ),
+            hygiene_mod.scan_text(f"parapet-worker <{allowed}>", "test"),
             [],
+        )
+        self.assertFalse(
+            hygiene_mod.has_other_github_noreply_bytes(f"parapet-worker <{allowed}>".encode())
         )
         for bad in (
             f"12345+someone{noreply_domain}",
@@ -1087,9 +1089,65 @@ class HygieneRangeTests(unittest.TestCase):
             f"parapet-worker{noreply_domain}",
             noreply_domain,
             f"319884068+parapet-worker{noreply_domain}.evil",
+            f"user{mixed_domain}",
+            f"319884068+parapet-worker{mixed_domain}",
+            f"\u00e9319884068+parapet-worker{noreply_domain}",
+            f"319884068+parapet-worker{noreply_domain}\u00e9",
         ):
             with self.subTest(bad=bad):
                 self.assertTrue(hygiene_mod.scan_text(bad, "test"))
+                self.assertTrue(
+                    hygiene_mod.has_other_github_noreply_bytes(bad.encode("utf-8"))
+                )
+
+    def test_explicit_missing_or_empty_hygiene_blocklist_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = Path(temp_dir)
+            self.run_git(repo, "init", "-b", "main")
+            base = self.commit(
+                repo, "base", "parapet-worker", "319884068+parapet-worker@users.noreply.github.com"
+            )
+            clean = self.commit(
+                repo, "clean", "parapet-worker", "319884068+parapet-worker@users.noreply.github.com"
+            )
+            for bad_env in ("", str(repo / "missing-blocklist.local"), str(repo)):
+                with self.subTest(blocklist=bad_env):
+                    result = subprocess.run(
+                        [
+                            sys.executable,
+                            str(ROOT / "scripts" / "check_public_hygiene.py"),
+                            f"{base}..{clean}",
+                        ],
+                        cwd=repo,
+                        env={**os.environ, "HYGIENE_BLOCKLIST": bad_env},
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("HYGIENE_BLOCKLIST", result.stderr)
+            blocklist = repo / "blocklist.local"
+            blocklist.write_text("secret-marker-xyz\n")
+            leaked = self.commit(
+                repo,
+                "contains secret-marker-xyz",
+                "parapet-worker",
+                "319884068+parapet-worker@users.noreply.github.com",
+            )
+            blocked = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts" / "check_public_hygiene.py"),
+                    f"{clean}..{leaked}",
+                ],
+                cwd=repo,
+                env={**os.environ, "HYGIENE_BLOCKLIST": str(blocklist)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(blocked.returncode, 1)
+            self.assertIn("local-blocklist literal", blocked.stdout)
 
 
 class ReleaseProvenanceControlTests(unittest.TestCase):
