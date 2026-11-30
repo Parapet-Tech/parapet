@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Exact existing release tag (v0.2.0)
+        description: Exact existing release tag vX.Y.Z
         required: true
         type: string
       build_run_id:
@@ -44,14 +44,14 @@ on:
         required: true
         type: string
       authorization:
-        description: Type exactly PUBLISH PYPI v0.2.0
+        description: Type exactly PUBLISH PYPI and the tag
         required: true
         type: string
 
 permissions: {}
 
 concurrency:
-  group: publish-pypi-v0.2.0
+  group: publish-pypi
   cancel-in-progress: false
 
 jobs:
@@ -91,15 +91,17 @@ jobs:
           test "$GITHUB_TRIGGERING_ACTOR" = "parapet-worker"
           test "$SENDER_LOGIN" = "parapet-worker"
           test "$SENDER_ID" = "319884068"
-          test "$TAG" = "v0.2.0"
-          test "$NAMED_AUTHORIZATION" = "PUBLISH PYPI v0.2.0"
+          tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          [[ "$TAG" =~ $tag_re ]]
+          test "$NAMED_AUTHORIZATION" = "PUBLISH PYPI $TAG"
+          [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
           [[ "$CONTROL_COMMIT" =~ ^[0-9a-f]{40}$ ]]
           [[ "$CONTROL_TREE" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$CONTROL_COMMIT"
           test "$(git rev-parse HEAD^{tree})" = "$CONTROL_TREE"
           test -z "$(git status --porcelain)"
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$CONTROL_COMMIT"
-          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/release/v0.2.0" --jq .object.sha)" = "$RELEASE_COMMIT"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/release/$TAG" --jq .object.sha)" = "$RELEASE_COMMIT"
           test "$(gh api users/parapet-worker --jq '.login+":"+(.id|tostring)+":"+.type')" = "parapet-worker:319884068:User"
           workflow_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/py-sdk-publish.yml")
           test "$(jq -r .id <<<"$workflow_json")" = "$EXPECTED_WORKFLOW_ID"
@@ -119,6 +121,7 @@ jobs:
           # Repository and environment administration endpoints are intentionally
           # unavailable to this restricted workflow token and are enforced externally.
           {
+            echo "release_tag=$TAG release_commit=$RELEASE_COMMIT"
             echo "control_commit=$CONTROL_COMMIT"
             echo "control_tree=$CONTROL_TREE"
             echo "workflow_id=$EXPECTED_WORKFLOW_ID"
@@ -128,7 +131,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   publish:
-    name: Publish reviewed v0.2.0 wheels
+    name: Publish reviewed wheels
     needs: identity
     runs-on: ubuntu-24.04
     permissions:
@@ -157,14 +160,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          [[ "$RELEASE_TAG" =~ $tag_re ]]
           test "$GITHUB_RUN_ATTEMPT" = "1"
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$CONTROL_COMMIT"
-          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/release/v0.2.0" --jq .object.sha)" = "$EXPECTED_COMMIT"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/release/$RELEASE_TAG" --jq .object.sha)" = "$EXPECTED_COMMIT"
           test "$(sha256sum <(gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows/py-sdk-publish.yml?ref=$CONTROL_COMMIT" --jq .content | tr -d '\n' | base64 --decode) | awk '{print $1}')" = "$EXPECTED_WORKFLOW_SHA256"
           test "$(git cat-file -t "refs/tags/$RELEASE_TAG")" = "tag"
           test "$(git rev-parse "refs/tags/$RELEASE_TAG^{}")" = "$EXPECTED_COMMIT"
           test "$(git rev-parse "$EXPECTED_COMMIT^{tree}")" = "$EXPECTED_TREE"
           test "$(git archive --format=tar "$EXPECTED_COMMIT" | sha256sum | awk '{print $1}')" = "$EXPECTED_ARCHIVE_SHA256"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          test -z "$(git status --porcelain)"
+          test "$(python3 -c 'import tomllib; print(tomllib.load(open("parapet-py/pyproject.toml","rb"))["project"]["version"])')" = "${RELEASE_TAG#v}"
 
       - name: Bind attempt-1 successful wheel run and artifact set
         shell: bash
@@ -177,7 +185,7 @@ jobs:
           test "$(jq -r .event <<<"$run_json")" = "push"
           test "$(jq -r .status <<<"$run_json")" = "completed"
           test "$(jq -r .conclusion <<<"$run_json")" = "success"
-          test "$(jq -r .head_branch <<<"$run_json")" = "v0.2.0"
+          test "$(jq -r .head_branch <<<"$run_json")" = "$RELEASE_TAG"
           test "$(jq -r .head_sha <<<"$run_json")" = "$EXPECTED_COMMIT"
           test "$(jq -r .run_attempt <<<"$run_json")" = "1"
           test "$(jq -r '.actor.login+":"+(.actor.id|tostring)' <<<"$run_json")" = "parapet-worker:319884068"
@@ -220,8 +228,13 @@ jobs:
           from hashlib import sha256
           from hmac import compare_digest
           import os
+          import re
           from pathlib import Path
           from zipfile import ZipFile
+          tag = os.environ["RELEASE_TAG"]
+          if re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag) is None:
+              raise SystemExit("invalid release tag")
+          version = tag[1:]
           classes = {
               frozenset({"manylinux_2_17_x86_64", "manylinux2014_x86_64"}): "linux-x86_64",
               frozenset({"manylinux_2_17_aarch64", "manylinux2014_aarch64"}): "linux-aarch64",
@@ -236,7 +249,7 @@ jobs:
           observed, lines = set(), []
           for wheel in wheels:
               parts = wheel.stem.split("-")
-              if len(parts) != 5 or tuple(parts[:4]) != ("parapet", "0.2.0", "py3", "none"):
+              if len(parts) != 5 or tuple(parts[:4]) != ("parapet", version, "py3", "none"):
                   raise SystemExit(f"unexpected wheel identity: {wheel.name}")
               platform_tags = parts[4].split(".")
               kind = classes.get(frozenset(platform_tags))
@@ -253,7 +266,7 @@ jobs:
                   if len(meta) != 1 or len(wheel_meta) != 1:
                       raise SystemExit("invalid wheel metadata layout")
                   parsed = BytesParser().parsebytes(archive.read(meta[0]))
-                  if parsed.get("Name") != "parapet" or parsed.get("Version") != "0.2.0":
+                  if parsed.get("Name") != "parapet" or parsed.get("Version") != version:
                       raise SystemExit("wheel metadata identity mismatch")
                   wheel_tags = [
                       line.removeprefix("Tag: ")
@@ -271,11 +284,13 @@ jobs:
               raise SystemExit("wheel set does not match reviewed bytes")
           PY
 
-      - name: Stop if PyPI already has 0.2.0
+      - name: Stop if PyPI already has this version
         shell: bash
         run: |
           set -euo pipefail
-          code=$(curl --silent --show-error --output /tmp/pypi-v0.2.0.json --write-out '%{http_code}' https://pypi.org/pypi/parapet/0.2.0/json)
+          tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          [[ "$RELEASE_TAG" =~ $tag_re ]]
+          code=$(curl --silent --show-error --output /tmp/pypi-release.json --write-out '%{http_code}' "https://pypi.org/pypi/parapet/${RELEASE_TAG#v}/json")
           test "$code" = "404"
 
       - name: Require Trusted Publishing only

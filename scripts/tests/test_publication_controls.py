@@ -134,69 +134,15 @@ class LandingScriptTests(unittest.TestCase):
         self.assertIn("Test publication controls", workflow)
 
 
-class MacosArm64RecoveryWorkflowTests(unittest.TestCase):
-    def setUp(self):
-        self.workflow = (
-            ROOT
-            / ".github"
-            / "workflows"
-            / "v0.1.0-macos-arm64-recovery.yml"
-        ).read_text()
-
-    def test_recovery_is_manual_single_platform_and_read_only(self):
-        self.assertIn("workflow_dispatch:", self.workflow)
-        self.assertNotIn("\n  push:", self.workflow)
-        self.assertNotIn("\n  pull_request:", self.workflow)
-        self.assertEqual(self.workflow.count("runs-on:"), 1)
-        self.assertIn("runs-on: macos-15", self.workflow)
-        self.assertIn("contents: read", self.workflow)
-        self.assertNotIn("contents: write", self.workflow)
-        self.assertNotIn("secrets.", self.workflow)
-        self.assertNotIn("maturin upload", self.workflow)
-        self.assertNotIn("gh release", self.workflow)
-
-    def test_recovery_binds_the_exact_immutable_source(self):
-        for value in (
-            "5d1e2b2c0dfa07deaf38818a98a901401a5f5993",
-            "602738d7fabfe05a167cc010fd18975df3f32026",
-            "e201b80ed27d3b539bcb47ff2f548f87e16b039f",
-            "0e5529d84e707f440372721394d977eda374a7a18010d2170a45036d5035d1ec",
-            "refs/tags/$RELEASE_TAG^{tag}",
-            "refs/tags/$RELEASE_TAG^{}",
-            "git archive --format=tar",
-        ):
-            self.assertIn(value, self.workflow)
-
-    def test_recovery_preserves_the_reviewed_build_contract(self):
-        for value in (
-            "BUILD MACOS ARM64 v0.1.0",
-            "aarch64-apple-darwin",
-            'MACOSX_DEPLOYMENT_TARGET: "11.0"',
-            "maturin-version: v1.16.0",
-            '"maturin": "maturin 1.16.0"',
-            "--release --locked --out dist",
-            "parapet-0.1.0-py3-none-macosx_11_0_arm64.whl",
-            "parapet-v0.1.0-macos-arm64-recovery-wheel",
-            "parapet-v0.1.0-macos-arm64-recovery-provenance",
-            '"workflow_run_id": "42813653184"',
-            '"cancelled_job_id": "129821127293"',
-        ):
-            self.assertIn(value, self.workflow)
-        self.assertNotIn('["maturin", "--version"]', self.workflow)
-
-    def test_recovery_actions_are_pinned_to_observed_commits(self):
-        action_pins = (
-            "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
-            "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
-            "dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec",
-            "PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b",
-            "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
-        )
-        for pin in action_pins:
-            self.assertIn(pin, self.workflow)
+TAG_PATTERN = r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+TAG_RE_LINE = "tag_re='^" + TAG_PATTERN + "$'"
+# Synthetic identity: proves the controls follow the tag, not a remembered release.
+SYNTHETIC_TAG = "v9.8.7"
+SYNTHETIC_VERSION = "9.8.7"
+TOOLCHAIN_VERSION_PINS = {"v1.16.0", "1.99.1", "v4.3.0"}
 
 
-class V020PublicationControlTests(unittest.TestCase):
+class ReleasePublicationControlTests(unittest.TestCase):
     WORKFLOWS = (
         "py-sdk-wheels.yml",
         "py-sdk-publish.yml",
@@ -275,7 +221,7 @@ class V020PublicationControlTests(unittest.TestCase):
             check=False,
         )
 
-    def test_main_versions_are_one_coherent_development_identity(self):
+    def test_source_versions_are_one_coherent_identity(self):
         pyproject = tomllib.loads(
             (ROOT / "parapet-py" / "pyproject.toml").read_text()
         )
@@ -291,17 +237,24 @@ class V020PublicationControlTests(unittest.TestCase):
         package_lock = json.loads(
             (ROOT / "parapet-ts" / "package-lock.json").read_text()
         )
-        self.assertEqual(pyproject["project"]["version"], "0.3.0.dev0")
-        self.assertEqual(cargo_toml["package"]["version"], "0.3.0-dev.0")
+        cargo_version = cargo_toml["package"]["version"]
+        match = re.fullmatch(
+            r"((?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2})(?:-dev\.(0|[1-9][0-9]*))?",
+            cargo_version,
+        )
+        self.assertIsNotNone(match, f"unsupported version form: {cargo_version}")
+        assert match is not None
+        base, dev = match.groups()
+        # PEP 440 spelling of the same identity: X.Y.Z-dev.N <-> X.Y.Z.devN.
+        python_version = base if dev is None else f"{base}.dev{dev}"
+        self.assertEqual(pyproject["project"]["version"], python_version)
         root_lock = [
             item for item in cargo_lock["package"] if item["name"] == "parapet"
         ]
-        self.assertEqual([item["version"] for item in root_lock], ["0.3.0-dev.0"])
-        self.assertEqual(package["version"], "0.3.0-dev.0")
-        self.assertEqual(package_lock["version"], "0.3.0-dev.0")
-        self.assertEqual(
-            package_lock["packages"][""]["version"], "0.3.0-dev.0"
-        )
+        self.assertEqual([item["version"] for item in root_lock], [cargo_version])
+        self.assertEqual(package["version"], cargo_version)
+        self.assertEqual(package_lock["version"], cargo_version)
+        self.assertEqual(package_lock["packages"][""]["version"], cargo_version)
 
         metadata = subprocess.run(
             ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
@@ -312,7 +265,7 @@ class V020PublicationControlTests(unittest.TestCase):
         )
         packages = json.loads(metadata.stdout)["packages"]
         parapet = [item for item in packages if item["name"] == "parapet"]
-        self.assertEqual([item["version"] for item in parapet], ["0.3.0-dev.0"])
+        self.assertEqual([item["version"] for item in parapet], [cargo_version])
 
     def test_python_wheel_metadata_fixture_uses_pep440_identity(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -446,59 +399,61 @@ class V020PublicationControlTests(unittest.TestCase):
                         )
         self.assertEqual(single_quoted, 15)
 
+    def run_blocks(self, name: str) -> list[tuple[int, str]]:
+        workflow = self.workflow(name)
+        lines = workflow.splitlines()
+        blocks: list[tuple[int, str]] = []
+        index = 0
+        while index < len(lines):
+            match = re.match(
+                r"^(?P<indent>\s*)run:\s*(?P<body>.*)$", lines[index]
+            )
+            if match is None:
+                index += 1
+                continue
+            line_number = index + 1
+            body = match.group("body")
+            key_indent = len(match.group("indent"))
+            if re.fullmatch(r"[|>][+-]?", body):
+                index += 1
+                block_lines: list[str] = []
+                content_indent: int | None = None
+                while index < len(lines):
+                    line = lines[index]
+                    indent = len(line) - len(line.lstrip())
+                    if line and indent <= key_indent:
+                        break
+                    if line and content_indent is None:
+                        content_indent = indent
+                    if line:
+                        self.assertIsNotNone(content_indent)
+                        self.assertGreaterEqual(indent, content_indent)
+                        block_lines.append(line[content_indent:])
+                    else:
+                        block_lines.append("")
+                    index += 1
+                self.assertIsNotNone(
+                    content_indent, f"{name}:{line_number}: empty run block"
+                )
+                body = "\n".join(block_lines) + "\n"
+            else:
+                self.assertTrue(body, f"{name}:{line_number}: empty inline run")
+                index += 1
+            blocks.append((line_number, body))
+
+        self.assertEqual(
+            len(blocks),
+            len(re.findall(r"^\s*run:", workflow, re.MULTILINE)),
+        )
+        self.assertGreater(len(blocks), 0)
+        return blocks
+
     def test_all_workflow_run_blocks_parse_as_bash(self):
         expression = re.compile(r"\$\{\{.*?\}\}")
         for name in self.WORKFLOWS:
             with self.subTest(workflow=name):
-                workflow = self.workflow(name)
-                lines = workflow.splitlines()
-                blocks: list[tuple[int, str]] = []
-                index = 0
-                while index < len(lines):
-                    match = re.match(
-                        r"^(?P<indent>\s*)run:\s*(?P<body>.*)$", lines[index]
-                    )
-                    if match is None:
-                        index += 1
-                        continue
-                    line_number = index + 1
-                    body = match.group("body")
-                    key_indent = len(match.group("indent"))
-                    if re.fullmatch(r"[|>][+-]?", body):
-                        index += 1
-                        block_lines: list[str] = []
-                        content_indent: int | None = None
-                        while index < len(lines):
-                            line = lines[index]
-                            indent = len(line) - len(line.lstrip())
-                            if line and indent <= key_indent:
-                                break
-                            if line and content_indent is None:
-                                content_indent = indent
-                            if line:
-                                self.assertIsNotNone(content_indent)
-                                self.assertGreaterEqual(indent, content_indent)
-                                block_lines.append(line[content_indent:])
-                            else:
-                                block_lines.append("")
-                            index += 1
-                        self.assertIsNotNone(
-                            content_indent, f"{name}:{line_number}: empty run block"
-                        )
-                        body = "\n".join(block_lines) + "\n"
-                    else:
-                        self.assertTrue(body, f"{name}:{line_number}: empty inline run")
-                        index += 1
-                    blocks.append(
-                        (line_number, expression.sub("GITHUB_EXPRESSION", body))
-                    )
-
-                self.assertEqual(
-                    len(blocks),
-                    len(re.findall(r"^\s*run:", workflow, re.MULTILINE)),
-                )
-                self.assertGreater(len(blocks), 0)
-                for line_number, block in blocks:
+                for line_number, raw_block in self.run_blocks(name):
+                    block = expression.sub("GITHUB_EXPRESSION", raw_block)
                     with self.subTest(line=line_number):
                         result = subprocess.run(
                             ["bash", "-n", "-c", block],
@@ -531,11 +486,30 @@ class V020PublicationControlTests(unittest.TestCase):
             ),
             12,
         )
+        wheel_inputs = re.findall(
+            r"^      ([a-z0-9_]+):\n",
+            self.workflow("py-sdk-wheels.yml").split("\npermissions:", 1)[0],
+            re.MULTILINE,
+        )
+        self.assertEqual(
+            wheel_inputs,
+            [
+                "tag",
+                "authorization",
+                "candidate_commit",
+                "candidate_tree",
+                "candidate_archive_sha256",
+            ],
+        )
 
     def test_wheel_workflow_has_one_five_runner_contract(self):
         workflow = self.workflow("py-sdk-wheels.yml")
-        self.assertIn("BUILD PRETAG v0.2.0", workflow)
-        self.assertIn('tags: ["v0.2.0"]', workflow)
+        self.assertIn('test "$AUTHORIZATION" = "BUILD PRETAG $RELEASE_TAG"', workflow)
+        self.assertIn('tags: ["v[0-9]+.[0-9]+.[0-9]+"]', workflow)
+        self.assertIn('[[ "$pushed_tag" =~ $tag_re ]]', workflow)
+        self.assertIn('"refs/tags/$pushed_tag^{}")" = "$GITHUB_SHA"', workflow)
+        self.assertIn('expected_version=${pushed_tag#v}', workflow)
+        self.assertIn('expected_version=${RELEASE_TAG#v}', workflow)
         self.assertIn("os: macos-15", workflow)
         self.assertIn("runs-on: ${{ matrix.os }}", workflow)
         self.assertIn("macos-15-intel", workflow)
@@ -612,42 +586,71 @@ class V020PublicationControlTests(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as temp_dir:
                     root = Path(temp_dir)
                     wheels = self.write_five_wheels(
-                        root / "dist", "0.2.0", alias_first=alias_first
+                        root / "dist", SYNTHETIC_VERSION, alias_first=alias_first
                     )
-                    lines = [
-                        f"{hashlib.sha256(wheel.read_bytes()).hexdigest()}  {wheel.name}"
-                        for wheel in wheels
-                    ]
-                    wheel_set = hashlib.sha256(
-                        ("\n".join(sorted(lines)) + "\n").encode()
-                    ).hexdigest()
+                    wheel_set = self.wheel_set_sha256(wheels)
                     result = self.run_workflow_python(
                         publish,
                         cwd=root,
-                        env={"EXPECTED_WHEEL_SET_SHA256": wheel_set},
+                        env={
+                            "RELEASE_TAG": SYNTHETIC_TAG,
+                            "EXPECTED_WHEEL_SET_SHA256": wheel_set,
+                        },
                     )
                     self.assertEqual(
                         result.returncode, 0, result.stdout + result.stderr
                     )
+                    other = self.run_workflow_python(
+                        publish,
+                        cwd=root,
+                        env={
+                            "RELEASE_TAG": "v9.8.8",
+                            "EXPECTED_WHEEL_SET_SHA256": wheel_set,
+                        },
+                    )
+                    self.assertNotEqual(other.returncode, 0)
+                    self.assertIn("unexpected wheel identity", other.stderr)
+
+    def wheel_set_sha256(self, wheels: list[Path]) -> str:
+        lines = [
+            f"{hashlib.sha256(wheel.read_bytes()).hexdigest()}  {wheel.name}"
+            for wheel in wheels
+        ]
+        return hashlib.sha256(("\n".join(sorted(lines)) + "\n").encode()).hexdigest()
+
+    def stage_release_assets(self, assets: Path, tag: str) -> dict[str, str]:
+        version = tag[1:]
+        wheels = self.write_five_wheels(assets, version, alias_first=True)
+        payloads = [
+            assets / f"parapet-{tag}-macos-arm64-evaluator.tar.gz",
+            assets / f"parapet-{tag}-release-evidence.tar.gz",
+        ]
+        for index, payload in enumerate(payloads):
+            payload.write_bytes(f"asset-{index}".encode())
+        manifest = assets / f"parapet-{tag}-RELEASE_SHA256SUMS"
+        manifest.write_text(
+            "".join(
+                f"{hashlib.sha256(item.read_bytes()).hexdigest()}  {item.name}\n"
+                for item in wheels + payloads
+            )
+        )
+        return {
+            "EXPECTED_RELEASE_MANIFEST_SHA256": hashlib.sha256(
+                manifest.read_bytes()
+            ).hexdigest(),
+            "EXPECTED_WHEEL_SET_SHA256": self.wheel_set_sha256(wheels),
+        }
 
     def test_github_release_validator_uses_observed_alias_first_filenames(self):
         workflow = self.workflow("github-release-publish.yml")
-        self.assertIn(
-            "parapet-0.2.0-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
-            workflow,
-        )
-        self.assertIn(
-            "parapet-0.2.0-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
-            workflow,
-        )
-        self.assertNotIn(
-            "parapet-0.2.0-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
-            workflow,
-        )
-        self.assertNotIn(
-            "parapet-0.2.0-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
-            workflow,
-        )
+        for arch in ("x86_64", "aarch64"):
+            self.assertIn(
+                f'f"parapet-{{version}}-py3-none-manylinux2014_{arch}.manylinux_2_17_{arch}.whl"',
+                workflow,
+            )
+            self.assertNotIn(
+                f"py3-none-manylinux_2_17_{arch}.manylinux2014_{arch}.whl", workflow
+            )
 
         validator = self.workflow_python(
             "github-release-publish.yml",
@@ -655,42 +658,144 @@ class V020PublicationControlTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            assets = root / "release-assets"
-            wheels = self.write_five_wheels(
-                assets, "0.2.0", alias_first=True
-            )
-            payloads = [
-                assets / "parapet-v0.2.0-macos-arm64-evaluator.tar.gz",
-                assets / "parapet-v0.2.0-release-evidence.tar.gz",
-            ]
-            for index, payload in enumerate(payloads):
-                payload.write_bytes(f"asset-{index}".encode())
-            manifest = assets / "parapet-v0.2.0-RELEASE_SHA256SUMS"
-            manifest.write_text(
-                "".join(
-                    f"{hashlib.sha256(item.read_bytes()).hexdigest()}  {item.name}\n"
-                    for item in wheels + payloads
-                )
-            )
-            wheel_lines = [
-                f"{hashlib.sha256(wheel.read_bytes()).hexdigest()}  {wheel.name}"
-                for wheel in wheels
-            ]
+            hashes = self.stage_release_assets(root / "release-assets", SYNTHETIC_TAG)
             result = self.run_workflow_python(
-                validator,
-                cwd=root,
-                env={
-                    "EXPECTED_RELEASE_MANIFEST_SHA256": hashlib.sha256(
-                        manifest.read_bytes()
-                    ).hexdigest(),
-                    "EXPECTED_WHEEL_SET_SHA256": hashlib.sha256(
-                        ("\n".join(sorted(wheel_lines)) + "\n").encode()
-                    ).hexdigest(),
-                },
+                validator, cwd=root, env={"RELEASE_TAG": SYNTHETIC_TAG, **hashes}
             )
-            self.assertEqual(
-                result.returncode, 0, result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            # The same reviewed bytes must not publish under any other tag.
+            other = self.run_workflow_python(
+                validator, cwd=root, env={"RELEASE_TAG": "v9.8.8", **hashes}
             )
+            self.assertNotEqual(other.returncode, 0)
+
+    def test_asset_validators_refuse_malformed_tags(self):
+        validators = (
+            ("py-sdk-publish.yml", "Validate exact wheel bytes"),
+            (
+                "github-release-publish.yml",
+                "Verify exact detached manifest and asset bytes",
+            ),
+        )
+        for name, step in validators:
+            code = self.workflow_python(name, step)
+            for tag in ("", "9.8.7", "v9.8", "v9.8.7.1", "v09.8.7", "v9.8.7\n", "v9.8.7-rc1", "../v9.8.7"):
+                with self.subTest(workflow=name, tag=tag), tempfile.TemporaryDirectory() as temp_dir:
+                    result = self.run_workflow_python(
+                        code,
+                        cwd=Path(temp_dir),
+                        env={
+                            "RELEASE_TAG": tag,
+                            "EXPECTED_WHEEL_SET_SHA256": "0" * 64,
+                            "EXPECTED_RELEASE_MANIFEST_SHA256": "0" * 64,
+                        },
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("invalid release tag", result.stderr)
+
+    def test_shell_tag_pattern_is_uniform_and_strict(self):
+        accepted = ("v0.0.0", "v0.3.0", "v1.0.0", "v10.20.30")
+        refused = (
+            "", "0.3.0", "v0.3", "v0.3.0.1", "v00.3.0", "v0.03.0", "v0.3.0-rc1",
+            "v0.3.0 ", " v0.3.0", "V0.3.0", "v0.3.0\nv0.3.1", "v0.3.x", "release/v0.3.0",
+            "v0.3.0;id", "v0.3.0$(id)",
+        )
+        for name in self.WORKFLOWS:
+            workflow = self.workflow(name)
+            definitions = {
+                line.strip() for line in workflow.splitlines() if "tag_re=" in line
+            }
+            self.assertEqual(definitions, {TAG_RE_LINE}, name)
+            for candidate, expected in [(tag, 0) for tag in accepted] + [
+                (tag, 1) for tag in refused
+            ]:
+                with self.subTest(workflow=name, tag=candidate):
+                    result = subprocess.run(
+                        [
+                            "bash",
+                            "-c",
+                            "set -euo pipefail\n"
+                            + TAG_RE_LINE
+                            + '\n[[ "$CANDIDATE" =~ $tag_re ]]\n',
+                        ],
+                        env={**os.environ, "CANDIDATE": candidate},
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode, expected, result.stderr)
+
+    def test_tag_is_validated_before_every_derived_use(self):
+        derived = re.compile(r"release/\$|#v\}|refs/tags/\$pushed_tag|PRETAG \$|RELEASE \$|PYPI \$")
+        guarded = 0
+        for name in self.WORKFLOWS:
+            for line_number, block in self.run_blocks(name):
+                use = derived.search(block)
+                if use is None:
+                    continue
+                guarded += 1
+                with self.subTest(workflow=name, line=line_number):
+                    self.assertIn(TAG_RE_LINE, block)
+                    check = re.search(r'\[\[ "\$[A-Za-z_]+" =~ \$tag_re \]\]', block)
+                    self.assertIsNotNone(check)
+                    assert check is not None
+                    self.assertLess(check.start(), use.start())
+        self.assertEqual(guarded, 6)
+
+    def test_inputs_never_interpolate_into_shell(self):
+        for name in self.WORKFLOWS:
+            for line_number, block in self.run_blocks(name):
+                with self.subTest(workflow=name, line=line_number):
+                    self.assertNotIn("inputs.", block)
+                    self.assertNotIn("github.event", block)
+                    self.assertNotIn("github.head_ref", block)
+                    self.assertNotIn("github.ref_name", block)
+
+    def test_no_released_version_is_remembered_by_the_controls(self):
+        version_like = re.compile(r"(?<![\w.])v?[0-9]+\.[0-9]+\.[0-9]+(?![\w.])")
+        for name in self.WORKFLOWS:
+            with self.subTest(workflow=name):
+                found = set(version_like.findall(self.workflow(name)))
+                self.assertLessEqual(found, TOOLCHAIN_VERSION_PINS, name)
+        for path in (ROOT / ".github" / "workflows").iterdir():
+            self.assertIsNone(version_like.search(path.name), path.name)
+
+    def test_publication_is_serialized_and_bound_to_source_version(self):
+        for name, group in (
+            ("py-sdk-publish.yml", "publish-pypi"),
+            ("github-release-publish.yml", "publish-github-release"),
+        ):
+            with self.subTest(workflow=name):
+                workflow = self.workflow(name)
+                self.assertIn(
+                    f"concurrency:\n  group: {group}\n  cancel-in-progress: false\n",
+                    workflow,
+                )
+                self.assertIn('test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"', workflow)
+                self.assertIn(
+                    '["project"]["version"])\')" = "${RELEASE_TAG#v}"', workflow
+                )
+                self.assertIn(
+                    'git/ref/heads/release/$RELEASE_TAG" --jq .object.sha)" = "$EXPECTED_COMMIT"',
+                    workflow,
+                )
+                self.assertIn(
+                    'git/ref/heads/release/$TAG" --jq .object.sha)" = "$RELEASE_COMMIT"',
+                    workflow,
+                )
+        self.assertIn(
+            'test "$NAMED_AUTHORIZATION" = "PUBLISH PYPI $TAG"',
+            self.workflow("py-sdk-publish.yml"),
+        )
+        self.assertIn(
+            'test "$NAMED_AUTHORIZATION" = "PUBLISH GITHUB RELEASE $TAG"',
+            self.workflow("github-release-publish.yml"),
+        )
+        self.assertIn(
+            'test "$(jq -r .head_branch <<<"$run_json")" = "$RELEASE_TAG"',
+            self.workflow("py-sdk-publish.yml"),
+        )
 
     def test_publication_workflows_bind_control_actor_and_environments(self):
         pypi = self.workflow("py-sdk-publish.yml")
@@ -716,7 +821,7 @@ class V020PublicationControlTests(unittest.TestCase):
             )
         self.assertIn("id-token: write", pypi)
         self.assertIn("--non-interactive dist/*.whl", pypi)
-        self.assertIn("https://pypi.org/pypi/parapet/0.2.0/json", pypi)
+        self.assertIn('"https://pypi.org/pypi/parapet/${RELEASE_TAG#v}/json"', pypi)
         self.assertNotIn("contents: write", pypi)
         self.assertIn("contents: write", github)
         self.assertIn("--draft=false --latest --verify-tag", github)

@@ -3,7 +3,7 @@ name: Python SDK Wheels
 on:
   push:
     branches: [main]
-    tags: ["v0.2.0"]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
     paths:
       - "parapet-py/**"
       - "parapet/**"
@@ -15,12 +15,16 @@ on:
       - ".github/workflows/py-sdk-wheels.yml"
   workflow_dispatch:
     inputs:
+      tag:
+        description: Intended release tag vX.Y.Z
+        required: true
+        type: string
       authorization:
-        description: Type exactly BUILD PRETAG v0.2.0
+        description: Type exactly BUILD PRETAG and the tag
         required: true
         type: string
       candidate_commit:
-        description: Reviewed release/v0.2.0 commit
+        description: Reviewed release branch head commit
         required: true
         type: string
       candidate_tree:
@@ -63,6 +67,7 @@ jobs:
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           SENDER_LOGIN: ${{ github.event.sender.login }}
           SENDER_ID: ${{ github.event.sender.id }}
+          RELEASE_TAG: ${{ inputs.tag }}
           AUTHORIZATION: ${{ inputs.authorization }}
           CANDIDATE_COMMIT: ${{ inputs.candidate_commit }}
           CANDIDATE_TREE: ${{ inputs.candidate_tree }}
@@ -70,11 +75,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
           test "$RUN_ATTEMPT" = "1"
           case "$EVENT_NAME" in
             workflow_dispatch)
               test "$GITHUB_REF" = "refs/heads/main"
-              test "$AUTHORIZATION" = "BUILD PRETAG v0.2.0"
+              [[ "$RELEASE_TAG" =~ $tag_re ]]
+              test "$AUTHORIZATION" = "BUILD PRETAG $RELEASE_TAG"
               test "$ACTOR" = "parapet-worker"
               test "$ACTOR_ID" = "319884068"
               test "$TRIGGERING_ACTOR" = "parapet-worker"
@@ -86,27 +93,28 @@ jobs:
               [[ "$CANDIDATE_ARCHIVE_SHA256" =~ ^[0-9a-f]{64}$ ]]
               test "$(gh api users/parapet-worker --jq '.login+":"+(.id|tostring)+":"+.type')" = "parapet-worker:319884068:User"
               test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
-              release_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/release/v0.2.0" --jq .object.sha)
+              release_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/release/$RELEASE_TAG" --jq .object.sha)
               test "$release_sha" = "$CANDIDATE_COMMIT"
               test "$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$CANDIDATE_COMMIT" --jq .tree.sha)" = "$CANDIDATE_TREE"
-              git fetch --no-tags origin "+refs/heads/release/v0.2.0:refs/remotes/origin/release/v0.2.0"
-              test "$(git rev-parse refs/remotes/origin/release/v0.2.0)" = "$CANDIDATE_COMMIT"
+              git fetch --no-tags origin "+refs/heads/release/$RELEASE_TAG:refs/remotes/origin/release/$RELEASE_TAG"
+              test "$(git rev-parse "refs/remotes/origin/release/$RELEASE_TAG")" = "$CANDIDATE_COMMIT"
               test "$(git rev-parse "$CANDIDATE_COMMIT^{tree}")" = "$CANDIDATE_TREE"
               test "$(git archive --format=tar "$CANDIDATE_COMMIT" | sha256sum | awk '{print $1}')" = "$CANDIDATE_ARCHIVE_SHA256"
               echo "checkout_ref=$CANDIDATE_COMMIT" >> "$GITHUB_OUTPUT"
-              echo "expected_version=0.2.0" >> "$GITHUB_OUTPUT"
+              echo "expected_version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
               ;;
             push)
               if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-                test "$GITHUB_REF" = "refs/tags/v0.2.0"
+                pushed_tag="${GITHUB_REF#refs/tags/}"
+                [[ "$pushed_tag" =~ $tag_re ]]
                 test "$ACTOR" = "parapet-worker"
                 test "$ACTOR_ID" = "319884068"
                 test "$TRIGGERING_ACTOR" = "parapet-worker"
                 test "$SENDER_LOGIN" = "parapet-worker"
                 test "$SENDER_ID" = "319884068"
                 test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-                test "$(git rev-parse "refs/tags/v0.2.0^{}")" = "$GITHUB_SHA"
-                echo "expected_version=0.2.0" >> "$GITHUB_OUTPUT"
+                test "$(git rev-parse "refs/tags/$pushed_tag^{}")" = "$GITHUB_SHA"
+                echo "expected_version=${pushed_tag#v}" >> "$GITHUB_OUTPUT"
               else
                 version=$(python3 -c 'import tomllib; print(tomllib.load(open("parapet-py/pyproject.toml","rb"))["project"]["version"])')
                 echo "expected_version=$version" >> "$GITHUB_OUTPUT"
