@@ -95,6 +95,8 @@ jobs:
               test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
               release_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/release/$RELEASE_TAG" --jq .object.sha)
               test "$release_sha" = "$CANDIDATE_COMMIT"
+              # The candidate is the protected main commit this run is on.
+              test "$CANDIDATE_COMMIT" = "$GITHUB_SHA"
               test "$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$CANDIDATE_COMMIT" --jq .tree.sha)" = "$CANDIDATE_TREE"
               git fetch --no-tags origin "+refs/heads/release/$RELEASE_TAG:refs/remotes/origin/release/$RELEASE_TAG"
               test "$(git rev-parse "refs/remotes/origin/release/$RELEASE_TAG")" = "$CANDIDATE_COMMIT"
@@ -114,6 +116,10 @@ jobs:
                 test "$SENDER_ID" = "319884068"
                 test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
                 test "$(git rev-parse "refs/tags/$pushed_tag^{}")" = "$GITHUB_SHA"
+                # A release tag is built only at the protected main head that
+                # is also the frozen release branch head.
+                test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+                test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/release/$pushed_tag" --jq .object.sha)" = "$GITHUB_SHA"
                 echo "expected_version=${pushed_tag#v}" >> "$GITHUB_OUTPUT"
               else
                 version=$(python3 -c 'import tomllib; print(tomllib.load(open("parapet-py/pyproject.toml","rb"))["project"]["version"])')

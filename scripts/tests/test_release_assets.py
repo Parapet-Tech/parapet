@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import importlib.util
 from pathlib import Path
 import shutil
@@ -281,11 +282,84 @@ class ReleaseAssetTests(unittest.TestCase):
         with self.assertRaisesRegex(builder.BuildError, "checksum mismatch: README.md"):
             builder.verify_evaluator_dir(LAYOUT, evaluator)
 
+    def test_link_targets_cover_every_document_link_form(self) -> None:
+        text = (
+            "[a](one.md) ![b](two.png) [c](three.md \"title\") [d](<four five.md>)\n"
+            "[e][ref] [f][other]\n\n[ref]: six.md\n  [other]: <seven eight.md> 'title'\n"
+            '<a href="nine.md">x</a> <img src=\'ten.png\'> <a href=eleven.md>y</a>\n'
+        )
+        self.assertEqual(
+            sorted(builder.link_targets(text)),
+            sorted(
+                ["one.md", "two.png", "three.md", "four five.md", "six.md",
+                 "seven eight.md", "nine.md", "ten.png", "eleven.md"]
+            ),
+        )
+
+    def test_archive_matching_its_source_and_wheel_verifies(self) -> None:
+        _, archive = self._build()
+        builder.verify_archive_matches_source(LAYOUT, self.source, self.wheel, archive)
+        # The gzip container may differ between compression libraries; the
+        # normalized tar stream is what must match.
+        recompressed = self.base / "recompressed" / archive.name
+        recompressed.parent.mkdir()
+        recompressed.write_bytes(
+            gzip.compress(gzip.decompress(archive.read_bytes()), compresslevel=1, mtime=0)
+        )
+        self.assertNotEqual(recompressed.read_bytes(), archive.read_bytes())
+        builder.verify_archive_matches_source(
+            LAYOUT, self.source, self.wheel, recompressed
+        )
+
+    def test_archive_from_other_source_or_wheel_bytes_is_refused(self) -> None:
+        _, archive = self._build()
+        # Unreviewed documentation: same names, different bytes.
+        guide = self.source / "docs/local-first-use.md"
+        original = guide.read_text()
+        guide.write_text(original + "\nunreviewed line\n")
+        with self.assertRaisesRegex(builder.BuildError, "differs from a rebuild"):
+            builder.verify_archive_matches_source(
+                LAYOUT, self.source, self.wheel, archive
+            )
+        guide.write_text(original)
+        # A different wheel with the same filename and metadata.
+        other = self.base / "other" / LAYOUT.wheel_name
+        other.parent.mkdir()
+        self._write_wheel(other)
+        with zipfile.ZipFile(other, "a") as extra:
+            extra.writestr("parapet/unreviewed.py", "x = 1\n")
+        with self.assertRaisesRegex(builder.BuildError, "differs from a rebuild"):
+            builder.verify_archive_matches_source(LAYOUT, self.source, other, archive)
+        builder.verify_archive_matches_source(LAYOUT, self.source, self.wheel, archive)
+
+    def test_incomplete_archive_is_refused_by_verification(self) -> None:
+        _, archive = self._build()
+        broken = self.base / "broken" / archive.name
+        broken.parent.mkdir()
+        broken.write_bytes(archive.read_bytes()[:-20])
+        with self.assertRaises((builder.BuildError, tarfile.TarError, EOFError, OSError)):
+            builder.verify_archive_matches_source(
+                LAYOUT, self.source, self.wheel, broken
+            )
+
+    def test_cli_verify_mode_accepts_a_match_and_refuses_a_mismatch(self) -> None:
+        _, archive = self._build()
+        arguments = ["--version", VERSION, "--source-root", str(self.source),
+                     "--wheel", str(self.wheel), "--verify-archive", str(archive)]
+        self.assertEqual(builder.main(arguments), 0)
+        (self.source / "README.md").write_text("# Fixture changed\n")
+        self.assertEqual(builder.main(arguments), 2)
+
     def test_packaged_link_leaving_the_evaluator_fails_closed(self) -> None:
         cases = {
             "missing": "[gone](docs/not-packaged.md)",
             "outside": "[up](../outside.md)",
             "absolute": "[abs](/etc/hosts)",
+            "reference": "[up][r]\n\n[r]: ../outside.md",
+            "html": '<a href="../outside.md">up</a>',
+            "image": "![up](../outside.md)",
+            "titled": '[up](../outside.md "title")',
+            "angle": "[up](<../outside.md>)",
         }
         (self.base / "outside.md").write_text("outside\n")
         for label, link in cases.items():

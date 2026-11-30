@@ -22,6 +22,7 @@ import sys
 import tarfile
 import tempfile
 import zipfile
+import zlib
 
 
 CHECKSUM_NAME = "EVALUATOR_SHA256SUMS"
@@ -50,7 +51,18 @@ EXPECTED_DIRS = (
     "parapet/demo/v0",
 )
 CHECKSUM_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
-MARKDOWN_LINK_RE = re.compile(r"\[[^]]+\]\(([^)\s]+)\)")
+# Every form a packaged document can use to point at another file: inline
+# links and images (with an optional title or angle brackets), reference
+# definitions, and HTML href/src attributes.
+LINK_TARGET_RES = (
+    re.compile(r"\]\(\s*<([^>\n]*)>[^)\n]*\)"),
+    re.compile(r"\]\(\s*([^<)\s][^)\s]*)[^)\n]*\)"),
+    re.compile(r"^[ ]{0,3}\[[^\]\n]+\]:\s*<([^>\n]*)>", re.MULTILINE),
+    re.compile(r"^[ ]{0,3}\[[^\]\n]+\]:\s*([^<\s]\S*)", re.MULTILINE),
+    re.compile(r"""\b(?:href|src)\s*=\s*"([^"\n]*)\"""", re.IGNORECASE),
+    re.compile(r"""\b(?:href|src)\s*=\s*'([^'\n]*)'""", re.IGNORECASE),
+    re.compile(r"""\b(?:href|src)\s*=\s*([^\s"'>]+)""", re.IGNORECASE),
+)
 EXTERNAL_LINK_PREFIXES = ("https://", "http://", "mailto:")
 
 
@@ -282,13 +294,21 @@ def verify_evaluator_dir(layout: EvaluatorLayout, root: Path) -> None:
     verify_link_closure(root)
 
 
+def link_targets(text: str) -> list[str]:
+    """Every link, image, reference-definition and HTML target in a document."""
+    targets: list[str] = []
+    for pattern in LINK_TARGET_RES:
+        targets.extend(match.strip() for match in pattern.findall(text))
+    return targets
+
+
 def verify_link_closure(root: Path) -> None:
     """Refuse packaged Markdown whose relative links leave the evaluator."""
     resolved_root = root.resolve()
     for document in sorted(root.rglob("*.md")):
         text = document.read_text(encoding="utf-8")
-        for raw_target in MARKDOWN_LINK_RE.findall(text):
-            target = raw_target.split("#", 1)[0]
+        for raw_target in link_targets(text):
+            target = raw_target.split("#", 1)[0].split("?", 1)[0]
             if not target or target.startswith(EXTERNAL_LINK_PREFIXES):
                 continue
             resolved = (document.parent / target).resolve()
@@ -449,6 +469,38 @@ def build_release_evaluator(
     return out / layout.evaluator_name, out / layout.archive_name
 
 
+def archive_payload(archive_path: Path) -> bytes:
+    """The archive's tar stream, independent of the gzip container bytes."""
+    try:
+        return gzip.decompress(archive_path.read_bytes())
+    except (OSError, EOFError, zlib.error) as error:
+        raise BuildError("evaluator archive is not a complete gzip stream") from error
+
+
+def verify_archive_matches_source(
+    layout: EvaluatorLayout, source_root: Path, wheel: Path, archive: Path
+) -> None:
+    """Refuse an archive that is not exactly what this source and wheel build.
+
+    The tar stream is fully normalized, so it is compared byte for byte. The
+    gzip container is not: its bytes depend on the compression library, and
+    it is covered separately by the release checksum manifest.
+    """
+    archive = archive.absolute()
+    verify_archive(layout, archive)
+    workdir = Path(tempfile.mkdtemp(prefix=".evaluator-verify-"))
+    try:
+        _, rebuilt = build_release_evaluator(
+            layout, source_root, wheel, workdir / "rebuilt"
+        )
+        if archive_payload(rebuilt) != archive_payload(archive):
+            raise BuildError(
+                "evaluator archive differs from a rebuild of this source and wheel"
+            )
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True, help="release version X.Y.Z")
@@ -459,7 +511,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=Path(__file__).resolve().parent.parent,
         help="checked-out release source tree (default: this checkout)",
     )
-    parser.add_argument("--out", required=True, type=Path)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--out", type=Path, help="build into this new directory")
+    target.add_argument(
+        "--verify-archive",
+        type=Path,
+        help="rebuild and require this existing archive to match exactly",
+    )
     return parser.parse_args(argv)
 
 
@@ -467,6 +525,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     try:
         layout = EvaluatorLayout.for_version(args.version)
+        if args.verify_archive is not None:
+            verify_archive_matches_source(
+                layout, args.source_root, args.wheel, args.verify_archive
+            )
+            print(f"archive_matches_source={args.verify_archive}")
+            return 0
         evaluator, archive = build_release_evaluator(
             layout, args.source_root, args.wheel, args.out
         )

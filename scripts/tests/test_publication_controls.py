@@ -741,7 +741,7 @@ class ReleasePublicationControlTests(unittest.TestCase):
                     self.assertIsNotNone(check)
                     assert check is not None
                     self.assertLess(check.start(), use.start())
-        self.assertEqual(guarded, 6)
+        self.assertEqual(guarded, 8)
 
     def test_inputs_never_interpolate_into_shell(self):
         for name in self.WORKFLOWS:
@@ -1051,6 +1051,104 @@ class HygieneRangeTests(unittest.TestCase):
                 result = self.hygiene(repo, revision_range)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("author is 'Other <other@example.com>'", result.stdout)
+
+
+class ReleaseProvenanceControlTests(unittest.TestCase):
+    """The released commit comes from protected main, and assets are re-derived."""
+
+    WORKFLOWS = ROOT / ".github" / "workflows"
+
+    def text(self, name: str) -> str:
+        return (self.WORKFLOWS / name).read_text()
+
+    def test_publishers_require_the_release_commit_to_be_the_control_commit(self):
+        for name in ("py-sdk-publish.yml", "github-release-publish.yml"):
+            with self.subTest(workflow=name):
+                workflow = self.text(name)
+                identity, publish = workflow.split("\n  publish:\n", 1)
+                self.assertIn('test "$RELEASE_COMMIT" = "$CONTROL_COMMIT"', identity)
+                # Re-checked after the human approval, before any effect.
+                self.assertIn('test "$EXPECTED_COMMIT" = "$CONTROL_COMMIT"', publish)
+
+    def test_wheel_builds_for_a_release_run_only_at_the_main_head(self):
+        workflow = self.text("py-sdk-wheels.yml")
+        self.assertIn('test "$CANDIDATE_COMMIT" = "$GITHUB_SHA"', workflow)
+        tag_branch = workflow[workflow.index('pushed_tag="${GITHUB_REF#refs/tags/}"'):]
+        tag_branch = tag_branch[: tag_branch.index("else")]
+        self.assertIn('git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"', tag_branch)
+        self.assertIn(
+            'git/ref/heads/release/$pushed_tag" --jq .object.sha)" = "$GITHUB_SHA"',
+            tag_branch,
+        )
+
+    def test_evaluator_rebuild_and_pypi_check_precede_the_public_effect(self):
+        workflow = self.text("github-release-publish.yml")
+        manifest = workflow.index("Verify exact detached manifest and asset bytes")
+        rebuild = workflow.index("--verify-archive")
+        pypi = workflow.index("https://pypi.org/pypi/parapet/${version}/json")
+        effect = workflow.index("gh release edit")
+        self.assertLess(manifest, rebuild)
+        self.assertLess(rebuild, pypi)
+        self.assertLess(pypi, effect)
+        self.assertEqual(workflow.count("gh release edit"), 1)
+        self.assertIn('--source-root "$GITHUB_WORKSPACE"', workflow)
+        self.assertIn(
+            '--wheel "release-assets/parapet-${version}-py3-none-macosx_11_0_arm64.whl"',
+            workflow,
+        )
+
+    def pypi_check(self) -> str:
+        workflow = self.text("github-release-publish.yml")
+        step = workflow[workflow.index("Require the exact reviewed wheels to be live on PyPI"):]
+        body = step.split("python3 - <<'PY'\n", 1)[1].split("\n          PY\n", 1)[0]
+        return textwrap.dedent(body)
+
+    def run_pypi_check(self, local: dict[str, bytes], document: dict) -> int:
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            (base / "release-assets").mkdir()
+            for name, data in local.items():
+                (base / "release-assets" / name).write_bytes(data)
+            (base / "pypi.json").write_text(json.dumps(document))
+            return subprocess.run(
+                [sys.executable, "-c", self.pypi_check()],
+                cwd=base,
+                env={**os.environ, "PYPI_VERSION": "9.8.7", "PYPI_JSON": str(base / "pypi.json")},
+                capture_output=True, text=True, check=False,
+            ).returncode
+
+    def test_pypi_check_requires_the_exact_five_reviewed_wheels(self):
+        from hashlib import sha256 as _sha256
+
+        wheels = {f"parapet-9.8.7-py3-none-plat{i}.whl": f"wheel {i}".encode() for i in range(5)}
+        local = {**wheels, "parapet-v9.8.7-RELEASE_SHA256SUMS": b"manifest"}
+
+        def document(entries, version="9.8.7"):
+            return {
+                "info": {"version": version},
+                "urls": [
+                    {"filename": n, "digests": {"sha256": _sha256(d).hexdigest()}, "yanked": False}
+                    for n, d in entries.items()
+                ],
+            }
+
+        self.assertEqual(self.run_pypi_check(local, document(wheels)), 0)
+        missing = dict(list(wheels.items())[:4])
+        extra = {**wheels, "parapet-9.8.7.tar.gz": b"sdist"}
+        changed = {**wheels, "parapet-9.8.7-py3-none-plat0.whl": b"other bytes"}
+        yanked = document(wheels)
+        yanked["urls"][0]["yanked"] = True
+        cases = {
+            "missing wheel": document(missing),
+            "extra file": document(extra),
+            "different bytes": document(changed),
+            "other version": document(wheels, version="9.8.6"),
+            "yanked": yanked,
+            "no file list": {"info": {"version": "9.8.7"}},
+        }
+        for label, pypi in cases.items():
+            with self.subTest(case=label):
+                self.assertNotEqual(self.run_pypi_check(local, pypi), 0)
 
 
 if __name__ == "__main__":

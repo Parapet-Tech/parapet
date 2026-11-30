@@ -97,6 +97,10 @@ jobs:
           [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
           [[ "$CONTROL_COMMIT" =~ ^[0-9a-f]{40}$ ]]
           [[ "$CONTROL_TREE" =~ ^[0-9a-f]{40}$ ]]
+          # The released source is the protected main commit itself, so it
+          # passed main's review and required checks. A release branch or tag
+          # at any other commit cannot be published.
+          test "$RELEASE_COMMIT" = "$CONTROL_COMMIT"
           test "$(git rev-parse HEAD)" = "$CONTROL_COMMIT"
           test "$(git rev-parse HEAD^{tree})" = "$CONTROL_TREE"
           test -z "$(git status --porcelain)"
@@ -165,6 +169,7 @@ jobs:
           test "$GITHUB_RUN_ATTEMPT" = "1"
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$CONTROL_COMMIT"
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/release/$RELEASE_TAG" --jq .object.sha)" = "$EXPECTED_COMMIT"
+          test "$EXPECTED_COMMIT" = "$CONTROL_COMMIT"
           test "$(sha256sum <(gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows/py-sdk-publish.yml?ref=$CONTROL_COMMIT" --jq .content | tr -d '\n' | base64 --decode) | awk '{print $1}')" = "$EXPECTED_WORKFLOW_SHA256"
           test "$(git cat-file -t "refs/tags/$RELEASE_TAG")" = "tag"
           test "$(git rev-parse "refs/tags/$RELEASE_TAG^{}")" = "$EXPECTED_COMMIT"

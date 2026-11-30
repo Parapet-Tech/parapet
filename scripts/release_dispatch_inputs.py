@@ -341,10 +341,26 @@ def control_inputs(
     }
 
 
+def require_release_is_control(
+    remote: RemoteReader, commit: str, names: ReleaseNames
+) -> None:
+    """The released commit must be the protected control branch head itself.
+
+    The workflows refuse anything else. Checking here keeps an unreviewed
+    release branch or tag from ever being turned into a dispatch command.
+    """
+    if remote.ref_object(f"heads/{CONTROL_BRANCH}") != commit:
+        raise DispatchInputError(
+            f"{names.branch} is not the {CONTROL_BRANCH} head; a release is cut "
+            f"from {CONTROL_BRANCH} and {CONTROL_BRANCH} stays frozen until it is published"
+        )
+
+
 def pretag_inputs(
     source: SourceReader, remote: RemoteReader, names: ReleaseNames
 ) -> dict[str, str]:
     candidate = candidate_inputs(source, remote, names)
+    require_release_is_control(remote, candidate["commit"], names)
     return {
         "tag": names.tag,
         "candidate_commit": candidate["commit"],
@@ -363,6 +379,7 @@ def pypi_inputs(
     if not build_run_id.isdigit():
         raise DispatchInputError("build run ID must be numeric")
     tagged = tagged_inputs(source, remote, names)
+    require_release_is_control(remote, tagged["commit"], names)
     return {
         "tag": names.tag,
         "build_run_id": build_run_id,
@@ -378,6 +395,7 @@ def github_release_inputs(
     source: SourceReader, remote: RemoteReader, names: ReleaseNames, assets_dir: Path
 ) -> dict[str, str]:
     tagged = tagged_inputs(source, remote, names)
+    require_release_is_control(remote, tagged["commit"], names)
     manifest_sha256, wheel_set = release_asset_hashes(assets_dir, names)
     return {
         "tag": names.tag,

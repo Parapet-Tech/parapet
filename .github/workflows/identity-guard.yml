@@ -79,4 +79,4 @@ jobs:
           fi
           python3 scripts/check_public_hygiene.py $RANGE $EXTRA
       - name: Test publication controls
-        run: python3 -m unittest scripts.tests.test_publication_controls scripts.tests.test_publisher_api_actor scripts.tests.test_publisher_gh
+        run: python3 -m unittest scripts.tests.test_publication_controls scripts.tests.test_publisher_api_actor scripts.tests.test_publisher_gh scripts.tests.test_release_assets scripts.tests.test_release_dispatch_inputs

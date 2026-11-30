@@ -39,6 +39,13 @@ verified by the reviewer.
 Because a release branch cannot move after creation, a candidate that needs a
 source change is abandoned and the fix ships as the next patch version.
 
+The released commit is always the `main` head. Every workflow refuses a
+release branch or tag at any other commit, so nothing can be published that
+did not land on `main` through its review and required checks. `main` stays
+frozen from the candidate until both publications are done. A fix to a
+release workflow during that window is also a new commit on `main`, so it
+too abandons the candidate and ships as the next patch version.
+
 ## Version identity
 
 `X.Y.Z` is three non-negative integers without leading zeros. The tag is
@@ -67,8 +74,9 @@ Open one pull request that:
 2. adds `docs/releases/vX.Y.Z/` with `RELEASE_NOTES.md`, `START_HERE.md`, and
    `RESULT_TEMPLATE.md`, starting from the previous release's directory;
 3. makes `README.md` and `docs/local-first-use.md` correct for someone who
-   has only the evaluator archive. Every relative link in them must resolve
-   inside the archive, or the evaluator build refuses.
+   has only the evaluator archive. Every relative link in them (inline
+   links and images, reference definitions, and HTML `href` or `src`) must
+   resolve inside the archive, or the evaluator build refuses.
 
 The pull request builds all five wheels in CI. Land it with
 `scripts/merge_pr_local.sh` once it is reviewed and green. The resulting
@@ -104,7 +112,9 @@ git push origin "refs/tags/$TAG"
 ```
 
 The tag push starts the wheel build that publication binds to. Record its run
-ID. It must succeed on attempt 1.
+ID. It must succeed on attempt 1. That run refuses unless the tagged commit is
+both the `main` head and the release branch head, so the branch from step 2
+must exist before the tag is pushed.
 
 ### 5. Stage the draft release
 
@@ -133,7 +143,9 @@ ID. It must succeed on attempt 1.
 ### 6. Publish
 
 Publish to PyPI first. A PyPI version can never be replaced, so the GitHub
-release is published only after the wheels are live.
+release is published only after the wheels are live. The GitHub publisher
+enforces this: it refuses unless PyPI serves exactly the five reviewed wheels
+for the version, with the same SHA-256 digests as the draft's wheel assets.
 
 ```sh
 python3 scripts/release_dispatch_inputs.py pypi --tag "$TAG" \
@@ -151,13 +163,20 @@ python3 scripts/release_dispatch_inputs.py github-release --tag "$TAG" \
 For each dispatch: review the printed inputs, type the authorization phrase,
 run the printed command from the publisher account. The human reviewer then
 compares the run summary with the review record and approves the environment
-in the browser. Both publishers refuse a second attempt, refuse if `main` or
-the release branch moved, and refuse if PyPI already has the version.
+in the browser. Both publishers refuse a second attempt and refuse if `main`
+or the release branch moved or differ from each other. The PyPI publisher
+refuses if PyPI already has the version.
+
+The GitHub publisher does not trust the uploaded evaluator archive. It
+rebuilds the evaluator from the tagged checkout and the validated macOS arm64
+wheel asset and refuses unless the draft's archive unpacks to exactly the
+same bytes. An evaluator built from a modified tree or a different wheel
+cannot be published.
 
 The script only reads. It refuses if the tag is lightweight, if the local tag
 differs from the remote tag, if the release branch head is not the tagged
-commit, if the source version is not the tag's version, or if any asset
-differs from the manifest.
+commit, if that commit is not the `main` head, if the source version is not
+the tag's version, or if any asset differs from the manifest.
 
 ### 7. Return `main` to development
 
@@ -170,7 +189,9 @@ listed under "Version identity", and land it.
 |---------|----------|
 | Tag | Strict `vX.Y.Z` pattern, checked before any derived use; annotated; peeled commit equals the reviewed commit |
 | Source | Commit, tree, and SHA-256 of `git archive --format=tar`; package version in the tagged source equals the tag |
-| Release branch | `release/vX.Y.Z` head equals the reviewed commit, re-read after approval |
+| Release branch | `release/vX.Y.Z` head equals the reviewed commit and the `main` head, re-read after approval |
+| Evaluator archive | Rebuilt in the publisher from the tagged source and the validated wheel; tar stream compared byte for byte |
+| PyPI before GitHub | The GitHub publisher requires the exact five reviewed wheels, by SHA-256, to be live on PyPI |
 | Control | `main` head, its tree, the workflow's numeric ID, and the SHA-256 of the workflow file at that commit, re-read after approval |
 | Actor | Publisher login and numeric ID as actor, triggering actor, and sender |
 | Intent | The typed phrase `BUILD PRETAG`, `PUBLISH PYPI`, or `PUBLISH GITHUB RELEASE` followed by the tag |

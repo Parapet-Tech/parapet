@@ -64,6 +64,10 @@ jobs:
           [[ "$CONTROL_COMMIT" =~ ^[0-9a-f]{40}$ ]]
           [[ "$CONTROL_TREE" =~ ^[0-9a-f]{40}$ ]]
           [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          # The released source is the protected main commit itself, so it
+          # passed main's review and required checks. A release branch or tag
+          # at any other commit cannot be published.
+          test "$RELEASE_COMMIT" = "$CONTROL_COMMIT"
           test "$(git rev-parse HEAD)" = "$CONTROL_COMMIT"
           test "$(git rev-parse HEAD^{tree})" = "$CONTROL_TREE"
           test -z "$(git status --porcelain)"
@@ -129,6 +133,7 @@ jobs:
           test "$GITHUB_RUN_ATTEMPT" = "1"
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$CONTROL_COMMIT"
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/release/$RELEASE_TAG" --jq .object.sha)" = "$EXPECTED_COMMIT"
+          test "$EXPECTED_COMMIT" = "$CONTROL_COMMIT"
           test "$(sha256sum <(gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows/github-release-publish.yml?ref=$CONTROL_COMMIT" --jq .content | tr -d '\n' | base64 --decode) | awk '{print $1}')" = "$EXPECTED_WORKFLOW_SHA256"
           test "$(git cat-file -t "refs/tags/$RELEASE_TAG")" = "tag"
           test "$(git rev-parse "refs/tags/$RELEASE_TAG^{}")" = "$EXPECTED_COMMIT"
@@ -232,6 +237,65 @@ jobs:
           wheel_set = sha256(("\n".join(sorted(wheel_lines)) + "\n").encode()).hexdigest()
           if not compare_digest(wheel_set, os.environ["EXPECTED_WHEEL_SET_SHA256"]):
               raise SystemExit("wheel set does not match reviewed bytes")
+          PY
+
+      - name: Rebuild the evaluator from the tagged source and the validated wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          [[ "$RELEASE_TAG" =~ $tag_re ]]
+          version="${RELEASE_TAG#v}"
+          # The checkout is the reviewed tag (verified above) and the wheel is
+          # the standalone asset whose bytes were just validated. The draft
+          # evaluator must contain exactly what this build produces.
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          python3 scripts/build_release_evaluator.py \
+            --version "$version" \
+            --source-root "$GITHUB_WORKSPACE" \
+            --wheel "release-assets/parapet-${version}-py3-none-macosx_11_0_arm64.whl" \
+            --verify-archive "release-assets/parapet-${RELEASE_TAG}-macos-arm64-evaluator.tar.gz"
+
+      - name: Require the exact reviewed wheels to be live on PyPI
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          [[ "$RELEASE_TAG" =~ $tag_re ]]
+          version="${RELEASE_TAG#v}"
+          curl --silent --show-error --fail --max-time 60 --output /tmp/pypi-release.json "https://pypi.org/pypi/parapet/${version}/json"
+          PYPI_VERSION="$version" PYPI_JSON=/tmp/pypi-release.json python3 - <<'PY'
+          from hashlib import sha256
+          from hmac import compare_digest
+          import json, os
+          from pathlib import Path
+          version = os.environ["PYPI_VERSION"]
+          local = {
+              path.name: sha256(path.read_bytes()).hexdigest()
+              for path in Path("release-assets").iterdir()
+              if path.name.endswith(".whl")
+          }
+          document = json.loads(Path(os.environ["PYPI_JSON"]).read_text())
+          if document.get("info", {}).get("version") != version:
+              raise SystemExit("PyPI answered for a different version")
+          files = document.get("urls")
+          if not isinstance(files, list):
+              raise SystemExit("PyPI file list is missing")
+          published = {}
+          for entry in files:
+              name = entry.get("filename")
+              digest = entry.get("digests", {}).get("sha256")
+              if not isinstance(name, str) or not isinstance(digest, str) or name in published:
+                  raise SystemExit("PyPI file entry is malformed")
+              if entry.get("yanked"):
+                  raise SystemExit(f"PyPI file is yanked: {name}")
+              published[name] = digest
+          if len(local) != 5 or set(published) != set(local):
+              raise SystemExit("PyPI file set is not the reviewed wheel set")
+          for name, digest in local.items():
+              if not compare_digest(published[name], digest):
+                  raise SystemExit(f"PyPI digest differs from the reviewed wheel: {name}")
           PY
 
       - name: Re-read draft then make the sole public effect

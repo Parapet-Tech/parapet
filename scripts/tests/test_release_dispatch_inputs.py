@@ -30,8 +30,10 @@ NAMES = dispatch.ReleaseNames.for_tag(TAG)
 COMMIT = "c" * 40
 TREE = "d" * 40
 TAG_OBJECT = "e" * 40
-CONTROL = "a" * 40
-CONTROL_TREE = "b" * 40
+# A release is cut from the control branch head: one commit plays both roles.
+CONTROL = COMMIT
+CONTROL_TREE = TREE
+OTHER_MAIN = "a" * 40
 ARCHIVE = b"canonical archive bytes"
 WORKFLOW_BYTES = b"reviewed workflow bytes\n"
 PYPROJECT = b'[project]\nname = "parapet"\nversion = "9.8.7"\n'
@@ -221,6 +223,29 @@ class InputComputationTests(unittest.TestCase):
                     sorted([*inputs, "authorization"]), sorted(declared)
                 )
                 self.assertTrue(all(inputs.values()))
+
+    def test_release_commit_that_is_not_the_main_head_is_refused(self):
+        # An unreviewed release branch or tag must never become a dispatch.
+        stage_assets(self.base / "assets", NAMES)
+        write_five_wheels(self.base / "wheels", NAMES.version)
+        moved = {"heads/main": OTHER_MAIN}
+        attempts = {
+            "pretag": lambda: dispatch.pretag_inputs(
+                FakeSource(), FakeRemote(**moved), NAMES
+            ),
+            "pypi": lambda: dispatch.pypi_inputs(
+                FakeSource(), FakeRemote(**moved), NAMES, "4242", self.base / "wheels"
+            ),
+            "github-release": lambda: dispatch.github_release_inputs(
+                FakeSource(), FakeRemote(**moved), NAMES, self.base / "assets"
+            ),
+        }
+        for kind, attempt in attempts.items():
+            with self.subTest(workflow=kind):
+                with self.assertRaisesRegex(
+                    dispatch.DispatchInputError, "is not the main head"
+                ):
+                    attempt()
 
     def test_tagged_and_control_bindings(self):
         write_five_wheels(self.base / "wheels", NAMES.version)
@@ -467,6 +492,8 @@ class CommandBoundaryTests(unittest.TestCase):
             {
                 ("gh", "api", f"repos/{repository}/git/ref/heads/release/{TAG}",
                  "--jq", ".object.sha"): COMMIT.encode() + b"\n",
+                ("gh", "api", f"repos/{repository}/git/ref/heads/main",
+                 "--jq", ".object.sha"): COMMIT.encode() + b"\n",
                 ("git", "rev-parse", "--verify", f"{COMMIT}^{{commit}}"):
                     COMMIT.encode() + b"\n",
                 ("git", "cat-file", "blob", f"{COMMIT}:parapet-py/pyproject.toml"):
@@ -487,7 +514,7 @@ class CommandBoundaryTests(unittest.TestCase):
         read_only = {
             ("git", "rev-parse"), ("git", "cat-file"), ("git", "archive"), ("gh", "api"),
         }
-        self.assertEqual(len(runner.calls), 5)
+        self.assertEqual(len(runner.calls), 6)
         for args_issued, _ in runner.calls:
             self.assertIn(args_issued[:2], read_only)
             self.assertNotIn("--method", args_issued)
