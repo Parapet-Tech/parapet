@@ -4,8 +4,13 @@
 Usage:
   python scripts/check_no_data_commit.py
   python scripts/check_no_data_commit.py --all
+  python scripts/check_no_data_commit.py --range "<rev-list args>"
 
 Default mode checks staged files only (ACMR). Use --all to audit tracked files.
+Use --range to check every path added or modified by any commit selected by
+the given rev-list arguments, e.g. "base..tip" or "tip --not --remotes=origin"
+(as a pre-push hook does). A path added in one commit and deleted in a later
+one is still reported, because the push publishes both commits.
 """
 
 from __future__ import annotations
@@ -35,26 +40,36 @@ BLOCKED_PREFIXES = (
 
 
 def _run_git(args: list[str]) -> list[str]:
+    """Run git and return NUL-separated paths verbatim.
+
+    Every caller passes -z so git emits raw path bytes: no C-quoting of
+    non-ASCII or special characters, and no trimming of spaces.
+    """
     proc = subprocess.run(
-        ["git", *args],
+        ["git", "-c", "core.quotePath=false", *args],
         cwd=REPO_ROOT,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
         check=False,
     )
     if proc.returncode != 0:
-        print(proc.stderr.strip(), file=sys.stderr)
+        print(proc.stderr.decode("utf-8", "replace").strip(), file=sys.stderr)
         raise SystemExit(proc.returncode)
-    return [line.strip().replace("\\", "/") for line in proc.stdout.splitlines() if line.strip()]
+    out = proc.stdout.decode("utf-8", "surrogateescape")
+    return [p.replace("\\", "/") for p in out.replace("\n", "\0").split("\0") if p]
 
 
-def _collect_paths(all_tracked: bool) -> list[str]:
+def _collect_paths(all_tracked: bool, rev_range: str | None = None) -> list[str]:
+    if rev_range is not None:
+        revs = rev_range.split()
+        if not revs:
+            raise SystemExit("--range needs at least one revision")
+        return _run_git(["log", "-z", "-m", "--format=", "--name-only", "--no-renames", "--diff-filter=AM", *revs])
     if all_tracked:
-        tracked = set(_run_git(["ls-files"]))
-        staged_deleted = set(_run_git(["diff", "--cached", "--name-only", "--diff-filter=D"]))
+        tracked = set(_run_git(["ls-files", "-z"]))
+        staged_deleted = set(_run_git(["diff", "-z", "--cached", "--name-only", "--diff-filter=D"]))
         return sorted(tracked - staged_deleted)
-    return _run_git(["diff", "--cached", "--name-only", "--diff-filter=ACMR"])
+    return _run_git(["diff", "-z", "--cached", "--name-only", "--diff-filter=ACMR"])
 
 
 def _blocked(paths: list[str]) -> list[str]:
@@ -69,22 +84,30 @@ def _blocked(paths: list[str]) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Block commits of staged corpus/output data files.")
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--all",
         action="store_true",
         help="Audit all tracked files instead of staged files.",
     )
+    mode.add_argument(
+        "--range",
+        metavar="REVS",
+        help="Audit paths added or modified by the commits these rev-list arguments select.",
+    )
     args = parser.parse_args()
 
-    paths = _collect_paths(all_tracked=args.all)
+    paths = _collect_paths(all_tracked=args.all, rev_range=args.range)
     bad = _blocked(paths)
 
-    if not bad:
+    if args.range is not None:
+        scope = f"commits {args.range}"
+    else:
         scope = "tracked files" if args.all else "staged changes"
+    if not bad:
         print(f"OK: no blocked data paths in {scope}.")
         return 0
 
-    scope = "tracked files" if args.all else "staged changes"
     print(f"ERROR: blocked data paths found in {scope}:", file=sys.stderr)
     for p in bad:
         print(f"  - {p}", file=sys.stderr)
