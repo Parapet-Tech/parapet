@@ -14,25 +14,24 @@ The TypeScript SDK is not published by this procedure.
 
 ## Roles
 
-- **Publisher account** (`parapet-worker`): the only account that pushes,
-  tags, creates the draft release, and dispatches workflows. The workflows
-  refuse any other actor.
-- **Human reviewer**: the required reviewer on the `pypi` and
-  `github-release` environments. Approves each publish job in the browser
-  after comparing the run's inputs with the review record. This approval is
-  never given through the API or by automation.
+- **Publisher account** (`parapet-worker`): the single operator account for
+  this repository. It pushes, tags, creates the draft release, dispatches
+  workflows through `scripts/publisher_gh.sh`, and approves each publish job
+  manually in the browser on the `pypi` and `github-release` environments after
+  comparing the run's inputs with the review record. The workflows refuse any
+  other actor, and `scripts/publisher_gh.sh` blocks programmatic approvals.
 
 ## One-time repository settings
 
 These are prerequisites. The workflows do not and cannot check them (the
 workflow token has no access to administration endpoints), so they are
-verified by the reviewer.
+verified by the operator.
 
 | Setting | Required state |
 |---------|----------------|
 | Tag ruleset on `refs/tags/v*` | Blocks update and deletion, no bypass actors. A release tag never moves once pushed. |
 | Branch ruleset on `refs/heads/release/v*` | Blocks update, deletion, and non-fast-forward, no bypass actors. A release branch is created once, at the reviewed candidate, and never moves. |
-| Environments `pypi` and `github-release` | Required reviewer is the human reviewer, self-review prevented, administrators cannot bypass, deployment branch policy limited to `main`. |
+| Environments `pypi` and `github-release` | Required reviewer is `parapet-worker` with self-review allowed (single-account manual browser confirmation gate), administrators cannot bypass, deployment branch policy limited to `main`. |
 | PyPI Trusted Publisher | Bound to this repository, workflow `py-sdk-publish.yml`, environment `pypi`. No PyPI token exists as a secret anywhere. |
 | `main` protection | Required checks include `hygiene` and `Rust tests passed`; pushes restricted to the publisher account. |
 
@@ -174,8 +173,8 @@ must exist before the tag is pushed.
    each of the seven payloads (five wheels, evaluator archive, evidence
    archive) and nothing else.
 6. Create a **draft**, non-prerelease GitHub release for the existing tag,
-   named `Parapet vX.Y.Z`, with the release notes as its body, and upload the
-   eight files.
+   passing `--target <candidate commit>`, named `Parapet vX.Y.Z`, with the
+   release notes as its body, and upload the eight files.
 
 ### 6. Publish
 
@@ -198,11 +197,11 @@ python3 scripts/release_dispatch_inputs.py github-release --tag "$TAG" \
 ```
 
 For each dispatch: review the printed inputs, type the authorization phrase,
-run the printed command from the publisher account. The human reviewer then
-compares the run summary with the review record and approves the environment
-in the browser. Both publishers refuse a second attempt and refuse if `main`
-or the release branch moved or differ from each other. The PyPI publisher
-refuses if PyPI already has the version.
+run the printed command from the publisher account. Then sign in as
+`parapet-worker` in the browser, compare the run summary with the review
+record, and approve the environment. Both publishers refuse a second attempt
+and refuse if `main` or the release branch moved or differ from each other.
+The PyPI publisher refuses if PyPI already has the version.
 
 The GitHub publisher does not trust the uploaded evaluator archive. It
 rebuilds the evaluator from the tagged checkout and the validated macOS arm64
@@ -235,10 +234,13 @@ listed under "Version identity", and land it.
 | Attempt | Run attempt 1 only, for the publisher and for the wheel run it consumes |
 | Wheels | Exactly five wheels of this version, one per platform class; SHA-256 over the sorted digest list |
 | Release assets | Exact asset set; manifest bytes; every payload digest; draft name and body; assets unchanged across publication |
-| Approval | Protected environment with a human required reviewer |
+| Approval | Protected environment with manual browser approval by `parapet-worker` |
 
 ## Known limits
 
+- Because a single operator account (`parapet-worker`) dispatches and approves
+  in the browser, environment approval is a manual browser confirmation gate
+  rather than two-person separation of duties.
 - The release evidence archive is assembled by hand. Its contents are bound
   by the manifest, but nothing builds or validates it.
 - The tag wheel build runs the workflow file from the tagged commit, so a

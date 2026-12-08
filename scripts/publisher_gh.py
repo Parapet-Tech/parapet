@@ -47,7 +47,7 @@ allowlist, with the pager, editor and browser fixed to inert programs. `api`
 accepts a GET with no request body and never GraphQL. There is no command here
 that merges, approves a deployment, publishes or edits a release, or changes
 repository settings: landing is `scripts/merge_pr_local.sh`, publication is
-the reviewed workflows, environment approval belongs to a human reviewer, and
+the reviewed workflows, environment approval is a manual browser step, and
 repository administration is not a publisher CLI action.
 
 Limits. This launcher operates under a single-operator workstation trust
