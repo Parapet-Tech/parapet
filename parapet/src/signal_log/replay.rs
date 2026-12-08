@@ -256,8 +256,8 @@ pub struct Mismatch {
 pub struct ReplayOutcome {
     pub record_id: String,
     /// False when the replay build or inputs cannot be bound to the
-    /// recording (different build digest, or a layer with external model
-    /// files); such a run is never reported as reproduced.
+    /// recording (different build identity digest, or a layer with external
+    /// model files); such a run is never reported as reproduced.
     pub comparable: bool,
     pub not_comparable_reasons: Vec<String>,
     pub recorded_action: Option<InboundAction>,
@@ -269,7 +269,8 @@ pub struct ReplayOutcome {
 }
 
 impl ReplayOutcome {
-    /// The recorded inbound decision was reproduced by the same build.
+    /// The recorded inbound decision was reproduced under a matching build
+    /// identity digest and config digest.
     pub fn reproduced(&self) -> bool {
         self.comparable && self.mismatches.is_empty()
     }
@@ -633,6 +634,71 @@ mod tests {
         std::fs::write(&path, b"{\"model\":\"x\",\"messages\":[]}").unwrap();
         let err = replay(&dir, &ids[0], &yaml).await.unwrap_err();
         assert!(err.to_string().contains("body_ref"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn replay_rejects_comparability_when_build_input_changes() {
+        use crate::signal_log::build_identity::{compute_digest, BuildEnv, INPUTS};
+
+        let (_tmp, dir) = crate::signal_log::test_dir();
+        let yaml = config_yaml(&dir);
+        let ids = record_session(&yaml).await;
+
+        let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let base_env = BuildEnv {
+            pkg_version: env!("CARGO_PKG_VERSION").into(),
+            target: "aarch64-apple-darwin".into(),
+            host: "aarch64-apple-darwin".into(),
+            profile: "debug".into(),
+            opt_level: "0".into(),
+            debug: "true".into(),
+            encoded_rustflags: "".into(),
+            rustc_version: "rustc 1.95.0 (test)".into(),
+            cargo_version: "cargo 1.95.0 (test)".into(),
+            features: vec![],
+            cfgs: vec![],
+        };
+        let (d_base, _) = compute_digest(manifest_root, INPUTS, &base_env).unwrap();
+        let mut with_feature = base_env.clone();
+        with_feature
+            .features
+            .push(("CARGO_FEATURE_EVAL".into(), "1".into()));
+        let (d_feature, _) = compute_digest(manifest_root, INPUTS, &with_feature).unwrap();
+        assert_ne!(
+            d_base, d_feature,
+            "enabling a Cargo feature must change the build identity digest"
+        );
+        assert_ne!(
+            d_feature,
+            super::super::builder::BUILD_DIGEST,
+            "synthetic feature-variant digest must differ from current build"
+        );
+
+        let day_file = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.file_name().to_string_lossy().starts_with("records-"))
+            .unwrap()
+            .path();
+        let original = std::fs::read_to_string(&day_file).unwrap();
+
+        for other_digest in [d_feature.as_str(), ""] {
+            std::fs::write(
+                &day_file,
+                original.replace(super::super::builder::BUILD_DIGEST, other_digest),
+            )
+            .unwrap();
+            let out = replay(&dir, &ids[0], &yaml).await.unwrap();
+            assert!(!out.comparable, "digest {other_digest:?} must not be comparable");
+            assert!(!out.reproduced(), "digest {other_digest:?} must not be reproduced");
+            assert!(
+                out.not_comparable_reasons
+                    .iter()
+                    .any(|r| r.contains("build digest differs")),
+                "{:?}",
+                out.not_comparable_reasons
+            );
+        }
     }
 
     #[test]

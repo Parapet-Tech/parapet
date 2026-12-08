@@ -30,8 +30,11 @@ use super::sink::{now_ms, SignalRecordSink};
 
 pub const RECORD_ID_HEADER: &str = "x-parapet-record-id";
 
-/// Digest of every input compiled into this build (`build.rs`).
-pub const BUILD_DIGEST: &str = env!("PARAPET_SOURCE_DIGEST");
+/// Fail-closed digest of every compiled crate input (`build.rs`, manifest,
+/// lockfile, sources, embedded assets) and behavior-relevant compilation
+/// identity (target, host, profile, opt-level, debuginfo, Cargo features,
+/// cfg flags, rustflags, and rustc/cargo versions).
+pub const BUILD_DIGEST: &str = env!("PARAPET_BUILD_DIGEST");
 /// Git commit of this build when known (informational).
 pub const BUILD_COMMIT: &str = env!("PARAPET_GIT_COMMIT");
 

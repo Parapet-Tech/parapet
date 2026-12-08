@@ -198,8 +198,9 @@ pub struct SignalRecord {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct InboundRecord {
     pub engine_version: String,
-    /// Digest of every input compiled into the producing build (see
-    /// `build.rs`); replay requires an exact match.
+    /// Fail-closed digest of the producing build's compiled inputs and
+    /// compilation identity (see `build.rs` and `build_identity.rs`); replay
+    /// requires an exact match for comparability.
     #[serde(default)]
     pub build_digest: String,
     /// Git commit of the producing build when known (informational).

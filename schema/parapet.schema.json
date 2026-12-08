@@ -116,6 +116,10 @@
           "$ref": "#/$defs/l2aConfig"
         }
       }
+    },
+    "signal_log": {
+      "description": "Opt-in inbound-shadow signal logging configuration. Writes signal_record.v1 JSONL records to a local owner-only directory; omit to disable. WARNING: enabling capture_bodies persists exact decoded request bodies (including message text) on disk for replay.",
+      "$ref": "#/$defs/signalLogConfig"
     }
   },
   "$defs": {
@@ -307,6 +311,44 @@
           "description": "Streaming redaction window size in characters (L5a only).",
           "type": "integer",
           "minimum": 1
+        }
+      }
+    },
+    "signalLogConfig": {
+      "description": "Opt-in inbound-shadow signal logging configuration (signal_record.v1). WARNING: enabling capture_bodies persists exact decoded request bodies (including message text) on disk for replay.",
+      "type": "object",
+      "required": ["dir"],
+      "additionalProperties": false,
+      "properties": {
+        "dir": {
+          "description": "Absolute directory path owned by the running user (created with mode 0700 on Unix) where signal records are written.",
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(/|[A-Za-z]:[/\\\\]|\\\\\\\\)"
+        },
+        "capture_bodies": {
+          "description": "Store each exact decoded request body (including message text) on disk for replay. WARNING: persists exact request content on disk; default false, enable only for operator-selected runs.",
+          "type": "boolean",
+          "default": false
+        },
+        "max_days": {
+          "description": "Retention limit by age in days. Must be a positive integer.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "default": 30
+        },
+        "max_bytes": {
+          "description": "Retention limit by total retained size in bytes. Must be a positive integer.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 2147483648
+        },
+        "queue_len": {
+          "description": "Bounded writer queue length; a full queue drops records and persists drop counts. Must be a positive integer.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 1024
         }
       }
     }

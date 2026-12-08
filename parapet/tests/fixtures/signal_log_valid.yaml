@@ -1,0 +1,15 @@
+parapet: v1
+
+tools:
+  _default:
+    allowed: false
+
+# WARNING: enabling capture_bodies persists exact decoded request bodies
+# (including message text) on disk for replay; keep false except for
+# operator-selected runs.
+signal_log:
+  dir: /home/user/parapet-signals
+  capture_bodies: false
+  max_days: 30
+  max_bytes: 2147483648
+  queue_len: 1024

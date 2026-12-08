@@ -9,6 +9,7 @@
 //! never change a request's status, body or headers beyond the added
 //! `x-parapet-record-id`.
 
+pub mod build_identity;
 pub mod builder;
 pub mod record;
 pub mod replay;

@@ -33,6 +33,9 @@ This remains a research release. It is not stable or production-ready.
 
 - Inbound-shadow signal records with optional body capture and the
   `parapet-replay` binary (`report`, `sample`, `replay`).
+- Warning: enabling `signal_log.capture_bodies: true` (off by default) persists
+  exact decoded request bodies (including message text) on disk for replay;
+  enable only for operator-selected runs.
 - Exact float read-back for bit-identical replay; upstream
   `x-parapet-record-id` headers are stripped.
 - `parapet-replay` is built from the Rust crate (`cargo build --bin parapet-replay`)
