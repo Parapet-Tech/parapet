@@ -27,6 +27,7 @@ use crate::effect::RequestCaptureV0;
 use crate::effect::RuntimeEnvelopeV0;
 use crate::layers::l1::{EnsembleL1Scanner, L1Block, L1Scanner, L1Verdict, SvmModel};
 use crate::layers::l1_harness::{L1Harness, L1Model, L1Signal, OutcomeView};
+use crate::layers::l1_passage_gate::{run_gate, GateBreach, GateDecision, GateReport, L1PassageGate};
 use crate::layers::l2a::L2aScanner;
 use crate::layers::l3_inbound::{
     DefaultInboundScanner, InboundDualScanError, InboundScanner, InboundVerdict,
@@ -71,6 +72,9 @@ use uuid::Uuid;
 mod projected;
 mod responses;
 mod responses_stream_exec;
+mod signal_record;
+pub mod stream_refusal;
+mod upstream_error;
 pub use projected::{
     derive_projected_views, scan_projected_l3, L0ViewDeriver, L1ViewScorer, ProjectedEngineStage,
     ProjectedL3Block, ProjectedL3Match, ProjectedL3Result, ProjectedL3Source,
@@ -382,6 +386,9 @@ pub struct EngineDeps {
     /// production must leave this false to avoid leaking internals and
     /// hitting proxy header-size limits.
     pub emit_l1_signals: bool,
+    /// L1 passage confirmation gate (evaluation builds only; see
+    /// `layers::l1_passage_gate`). `None` leaves the shipped L1 verdict as is.
+    pub l1_passage_gate: Option<Arc<dyn L1PassageGate>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -409,6 +416,9 @@ pub struct EngineUpstreamClient {
     /// carrier receipts emitted for verified projected requests, ordered oldest-to-newest.
     carrier_receipts:
         std::sync::Mutex<std::collections::VecDeque<crate::provenance::CarrierReceipt>>,
+    /// Inbound-shadow signal recording; `None` unless `signal_log` is
+    /// configured and the sink started.
+    signal_sink: Option<Arc<dyn crate::signal_log::SignalRecordSink>>,
 }
 
 impl EngineUpstreamClient {
@@ -436,15 +446,38 @@ impl EngineUpstreamClient {
         #[cfg(not(windows))] envelope: Option<Arc<RuntimeEnvelopeV0>>,
     ) -> Self {
         let stream_executor = ResponsesStreamExecutor::new(deps.config.runtime.responses_stream);
+        // Fail open: a sink that cannot start leaves the engine unchanged.
+        let signal_sink = deps.config.runtime.signal_log.clone().and_then(|settings| {
+            match crate::signal_log::FileSignalSink::start(settings) {
+                Ok(sink) => Some(Arc::new(sink) as Arc<dyn crate::signal_log::SignalRecordSink>),
+                Err(e) => {
+                    tracing::warn!(error = %e, "signal log disabled: sink failed to start");
+                    None
+                }
+            }
+        });
         Self {
             deps,
             stream_executor,
+            signal_sink,
             #[cfg(not(windows))]
             envelope,
             carrier_receipts: std::sync::Mutex::new(std::collections::VecDeque::with_capacity(
                 MAX_RETAINED_CARRIER_RECEIPTS,
             )),
         }
+    }
+
+    /// Send content-free reasons for refused Responses streams to `sink`.
+    pub fn with_refusal_sink(mut self, sink: Arc<dyn stream_refusal::RefusalSink>) -> Self {
+        self.stream_executor.set_refusal_sink(sink);
+        self
+    }
+
+    /// Record inbound-shadow signals to `sink` (replaces any configured sink).
+    pub fn with_signal_sink(mut self, sink: Arc<dyn crate::signal_log::SignalRecordSink>) -> Self {
+        self.signal_sink = Some(sink);
+        self
     }
 
     /// Snapshot of currently retained [`crate::provenance::CarrierReceipt`] records emitted by
@@ -732,14 +765,19 @@ impl UpstreamClient for EngineUpstreamClient {
         request: ProxyRequest,
         received_at: tokio::time::Instant,
     ) -> Result<ProxyResponse, ProxyError> {
-        self.run_pipeline(
-            provider,
-            request,
-            InboundBasis::WholeMessage,
-            None,
-            received_at,
-        )
-        .await
+        let mut record =
+            signal_record::start(self.signal_sink.as_ref(), &self.deps.config, &request);
+        let result = self
+            .run_pipeline(
+                provider,
+                request,
+                InboundBasis::WholeMessage,
+                None,
+                record.as_mut(),
+                received_at,
+            )
+            .await;
+        signal_record::finish(record, result)
     }
 }
 
@@ -791,6 +829,11 @@ impl EngineUpstreamClient {
             "verified carrier projected"
         );
 
+        let mut record =
+            signal_record::start(self.signal_sink.as_ref(), &self.deps.config, &request);
+        if let Some(r) = record.as_mut() {
+            r.set_basis("projected");
+        }
         let mut emitter =
             ProjectedReceiptEmitter::new(self, verified, &inputs, stage_sink, req_id.to_string());
         let mut result = self
@@ -799,6 +842,7 @@ impl EngineUpstreamClient {
                 request,
                 InboundBasis::Projected(&inputs),
                 Some(&mut emitter),
+                record.as_mut(),
                 tokio::time::Instant::now(),
             )
             .await;
@@ -816,7 +860,7 @@ impl EngineUpstreamClient {
             }
         }
 
-        result
+        signal_record::finish(record, result)
     }
 
     async fn run_pipeline(
@@ -825,6 +869,7 @@ impl EngineUpstreamClient {
         request: ProxyRequest,
         basis: InboundBasis<'_>,
         mut projected_receipt: Option<&mut ProjectedReceiptEmitter<'_>>,
+        mut record: Option<&mut crate::signal_log::RecordBuilder>,
         // The Responses stream wall-clock budget runs from request receipt.
         received_at: tokio::time::Instant,
     ) -> Result<ProxyResponse, ProxyError> {
@@ -857,6 +902,9 @@ impl EngineUpstreamClient {
             model = %ctx.model,
             "processing request"
         );
+        if let Some(r) = record.as_deref_mut() {
+            r.set_route(ctx.provider_str, &ctx.model);
+        }
 
         // The CLI attaches a receipt envelope even in ordinary proxy mode.
         // Only an executor binding or reserved effect run makes Responses
@@ -968,6 +1016,18 @@ impl EngineUpstreamClient {
         self.deps
             .trust_assigner
             .assign_trust(&mut messages, &self.deps.config);
+        // Tool definitions are scan-internal System messages, but role trust
+        // is for prompts, not tool schemas: they stay untrusted under any role
+        // policy, so trusting the system role never exempts a tool description.
+        for (msg, class) in messages.iter_mut().zip(&scan_classes) {
+            if *class == ScanContentClass::ToolDefinition {
+                msg.trust = crate::message::TrustLevel::Untrusted;
+            }
+        }
+        if let Some(r) = record.as_deref_mut() {
+            r.stage(crate::signal_log::record::Stage::Decoded);
+            r.set_messages(signal_record::messages_meta(&messages, &scan_classes));
+        }
 
         // 2.5) Opt-in receipt capture before any L0 mutation (contract 50747a52, step 1).
         // Responses has its own policy path and no receipt adapter; an ordinary
@@ -1081,6 +1141,10 @@ impl EngineUpstreamClient {
             L0ScanViews::passthrough(&messages)
         };
 
+        if let Some(r) = record.as_deref_mut() {
+            r.stage(crate::signal_log::record::Stage::Normalized);
+        }
+
         // Collect-then-decide: run all inbound layers before deciding.
         // Store the first block response; later layers still run for signal collection.
         let mut pending_block: Option<ProxyResponse> = None;
@@ -1088,6 +1152,7 @@ impl EngineUpstreamClient {
         // Hoisted layer results for the verdict processor.
         let mut l1_result_opt: Option<crate::layers::l1::L1Result> = None;
         let mut l1_signals_opt: Option<Vec<L1Signal>> = None;
+        let mut l1_gate_report_opt: Option<GateReport> = None;
         let mut inbound_result_opt: Option<crate::layers::l3_inbound::InboundResult> = None;
         let mut l4_result_opt: Option<crate::layers::l4::L4Result> = None;
 
@@ -1145,6 +1210,13 @@ impl EngineUpstreamClient {
                                     *class == ScanContentClass::ToolDefinition
                                 })
                     });
+                    if let Some(r) = record.as_deref_mut() {
+                        let l1 = &mut r.layers_mut().l1;
+                        l1.would_block = enforced_breached.is_some();
+                        l1.breach_message_index =
+                            enforced_breached.map(|b| b.signal.message_index);
+                        l1.breach_score = enforced_breached.map(|b| b.outcome.effective_raw);
+                    }
                     if let Some(shadow) = shadow_breached {
                         tracing::info!(
                             request_id = %ctx.request_id,
@@ -1165,10 +1237,19 @@ impl EngineUpstreamClient {
                         let eff = breached.outcome.effective_raw;
                         let mention = breached.outcome.outcome_view == OutcomeView::Unquoted;
                                 let score_label = if mention { "unquoted_score" } else { "score" };
+                        let window_label = breached
+                            .instruction_window
+                            .map(|w| {
+                                format!(
+                                    " (instruction window chars {}..{})",
+                                    w.start_char, w.end_char
+                                )
+                            })
+                            .unwrap_or_default();
                         L1Verdict::Block(L1Block {
                                     reason: format!(
-                                        "L1 {} {:.3} >= threshold {:.3}",
-                                        score_label, eff, l1_config.threshold
+                                        "L1 {} {:.3} >= threshold {:.3}{}",
+                                        score_label, eff, l1_config.threshold, window_label
                                     ),
                             message_index: breached.signal.message_index,
                             role: breached.signal.role.clone(),
@@ -1176,6 +1257,41 @@ impl EngineUpstreamClient {
                         })
                     } else {
                         L1Verdict::Allow
+                    };
+                    // Only an enforced block is a gate candidate; shadow hits
+                    // keep the shipped shadow result untouched.
+                    let verdict = match (&verdict, &self.deps.l1_passage_gate) {
+                        (L1Verdict::Block(_), Some(gate))
+                            if l1_config.mode == crate::config::L1Mode::Block =>
+                        {
+                            let report = self.l1_passage_gate_report(
+                                gate.as_ref(),
+                                l1_config.threshold,
+                                &dual_result,
+                                &scan_views,
+                                &scan_classes,
+                            );
+                            tracing::info!(
+                                request_id = %ctx.request_id,
+                                contract_hash = %ctx.contract_hash,
+                                layer = "L1",
+                                gate_decision = ?report.decision,
+                                gate_breaches = report.breaches.len(),
+                                gate_error = report.error.as_deref().unwrap_or(""),
+                                "L1 passage gate evaluated"
+                            );
+                            let released = report.decision == GateDecision::Release;
+                            if let Some(r) = record.as_deref_mut() {
+                                r.layers_mut().l1.gate_released = Some(released);
+                            }
+                            l1_gate_report_opt = Some(report);
+                            if released {
+                                L1Verdict::Allow
+                            } else {
+                                verdict
+                            }
+                        }
+                        _ => verdict,
                     };
 
                     match &verdict {
@@ -1373,6 +1489,7 @@ impl EngineUpstreamClient {
         // Timeout and concurrency are engine-level concerns; the scanner is synchronous.
         // Runtime errors respect engine.on_failure (open=skip, closed=503).
         let mut l2a_signals: Vec<Signal> = Vec::new();
+        let mut l2a_ran = false;
         if let (Some(scanner), Some(l2a_config), Some(semaphore)) = (
             &self.deps.l2a_scanner,
             &self.deps.config.policy.layers.l2a,
@@ -1399,6 +1516,7 @@ impl EngineUpstreamClient {
                     Ok(Ok(Ok(signals))) => {
                         let l2a_ms = l2a_start.elapsed().as_secs_f64() * 1000.0;
                         l2a_signals = signals;
+                        l2a_ran = true;
 
                         // Per-layer enforcement.
                         let has_block = l2a_signals
@@ -1836,6 +1954,26 @@ impl EngineUpstreamClient {
             .fold(0.0f32, f32::max);
         let l2a_has_scores = !l2a_signals.is_empty();
 
+        if let Some(r) = record.as_deref_mut() {
+            r.stage(crate::signal_log::record::Stage::InboundScanned);
+            signal_record::fill_layers(
+                r,
+                &self.deps.config,
+                signal_record::InboundResults {
+                    projected: matches!(basis, InboundBasis::Projected(_)),
+                    l1_signals: l1_signals_opt.as_ref(),
+                    l1_result: l1_result_opt.as_ref(),
+                    l1_gate: l1_gate_report_opt.as_ref(),
+                    l2a_configured: self.deps.l2a_scanner.is_some(),
+                    l2a_ran,
+                    l2a_signals: &l2a_signals,
+                    l3: inbound_result_opt.as_ref(),
+                    l4: l4_result_opt.as_ref(),
+                    scan_classes: &scan_classes,
+                },
+            );
+        }
+
         // Verdict processor (shadow — log only, no behavioral change).
         {
             let mut signals = Vec::new();
@@ -1858,6 +1996,9 @@ impl EngineUpstreamClient {
             }
             if !signals.is_empty() {
                 let verdict = self.deps.verdict_combiner.combine(&signals);
+                if let Some(r) = record.as_deref_mut() {
+                    r.set_combiner(signal_record::combiner_record(&verdict));
+                }
                 tracing::info!(
                     request_id = %ctx.request_id,
                     verdict_action = ?verdict.action,
@@ -1880,6 +2021,7 @@ impl EngineUpstreamClient {
             attach_evidence_headers(&mut resp.headers, evidence_count, &evidence_categories);
             if self.deps.emit_l1_signals {
                 attach_l1_signal_headers(&mut resp.headers, &l1_signals_opt);
+                attach_l1_gate_header(&mut resp.headers, &l1_gate_report_opt);
             }
             attach_l2a_score_headers(
                 &mut resp.headers,
@@ -1892,6 +2034,7 @@ impl EngineUpstreamClient {
 
         // 6) Forward to upstream
         if let Some((upstream_body, accept_encoding)) = prepared_stream {
+            let open_flag = record.as_deref().map(|r| r.upstream_flag());
             let mut resp = self
                 .forward_responses_stream(
                     provider,
@@ -1901,11 +2044,13 @@ impl EngineUpstreamClient {
                     received_at,
                     adapter.as_ref(),
                     &ctx,
+                    open_flag,
                 )
                 .await;
             attach_evidence_headers(&mut resp.headers, evidence_count, &evidence_categories);
             if self.deps.emit_l1_signals {
                 attach_l1_signal_headers(&mut resp.headers, &l1_signals_opt);
+                attach_l1_gate_header(&mut resp.headers, &l1_gate_report_opt);
             }
             attach_l2a_score_headers(
                 &mut resp.headers,
@@ -1958,6 +2103,11 @@ impl EngineUpstreamClient {
             timeout_ms: self.deps.config.runtime.engine.timeout_ms,
             stream,
         };
+        // The upstream request is opened now (signal log `forwarded`).
+        if let Some(r) = record.as_deref() {
+            r.upstream_flag()
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
 
         let upstream = self.deps.http.send(http_req).await.map_err(|e| match e {
                 HttpError::Timeout(msg) => ProxyError::UpstreamTimeout(msg),
@@ -1978,6 +2128,7 @@ impl EngineUpstreamClient {
             attach_evidence_headers(&mut resp.headers, evidence_count, &evidence_categories);
             if self.deps.emit_l1_signals {
                 attach_l1_signal_headers(&mut resp.headers, &l1_signals_opt);
+                attach_l1_gate_header(&mut resp.headers, &l1_gate_report_opt);
             }
             attach_l2a_score_headers(
                 &mut resp.headers,
@@ -2012,7 +2163,11 @@ impl EngineUpstreamClient {
         let body_bytes = maybe_decompress(&mut resp_headers, body_bytes)?;
 
         let processed = if responses_wire {
-            self.handle_responses_non_streaming_response(upstream.status, &body_bytes)
+            self.handle_responses_non_streaming_response(
+                upstream.status,
+                resp_headers.get(reqwest::header::RETRY_AFTER),
+                &body_bytes,
+            )
         } else {
             self.handle_non_streaming_response_with(provider, &body_bytes, &ctx, capture.as_ref())
         };
@@ -2039,6 +2194,7 @@ impl EngineUpstreamClient {
         attach_evidence_headers(&mut resp_headers, evidence_count, &evidence_categories);
         if self.deps.emit_l1_signals {
             attach_l1_signal_headers(&mut resp_headers, &l1_signals_opt);
+            attach_l1_gate_header(&mut resp_headers, &l1_gate_report_opt);
         }
         attach_l2a_score_headers(
             &mut resp_headers,
@@ -2085,6 +2241,7 @@ impl EngineUpstreamClient {
         received_at: tokio::time::Instant,
         adapter: &dyn ProviderAdapter,
         ctx: &RequestContext,
+        open_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> ProxyResponse {
         let url = match build_upstream_url(self.deps.resolver.as_ref(), provider, request) {
             Ok(url) => url,
@@ -2116,7 +2273,8 @@ impl EngineUpstreamClient {
             timeout_ms: self.deps.config.runtime.engine.timeout_ms,
             stream: true,
         };
-        let upstream = HttpSenderUpstream::new(Arc::clone(&self.deps.http), http_req);
+        let upstream =
+            HttpSenderUpstream::new(Arc::clone(&self.deps.http), http_req).with_open_flag(open_flag);
         let policy = StreamPolicy {
             config: &self.deps.config,
             evaluator: self.deps.constraint_evaluator.as_ref(),
@@ -2138,12 +2296,12 @@ impl EngineUpstreamClient {
 }
 /// Headers that mark a ChatGPT subscription (Codex) request. Their values are
 /// credentials or account bindings: forwarded byte-for-byte, never logged.
-const CHATGPT_SUBSCRIPTION_HEADERS: [&str; 4] = [
-    "chatgpt-account-id",
-    "originator",
-    "session-id",
-    "x-codex-beta-features",
-];
+///
+/// `session-id` is deliberately absent: stock OpenCode's ChatGPT login sends
+/// it on Responses requests to `api.openai.com/v1`, so it does not identify a
+/// request bound to the Codex target. It is still forwarded as-is.
+const CHATGPT_SUBSCRIPTION_HEADERS: [&str; 3] =
+    ["chatgpt-account-id", "originator", "x-codex-beta-features"];
 
 /// The only upstream a subscription-marked Responses stream may reach.
 const CHATGPT_CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
@@ -2224,7 +2382,18 @@ fn responses_stream_outcome_response(
             "responses_stream_idle_timeout",
             None,
         ),
-        O::UpstreamStatus => (StatusCode::BAD_GATEWAY, "upstream_status_rejected", None),
+        O::UpstreamStatus(summary) => {
+            tracing::info!(
+                upstream_status = summary.upstream_status,
+                upstream_code = summary.code.as_ref().map(|c| c.as_str()),
+                "Responses upstream stream returned an error status"
+            );
+            return ProxyResponse {
+                status: summary.client_status(),
+                headers: summary.headers(),
+                body: Body::from(summary.body()),
+            };
+        }
         O::UpstreamUnavailable => (StatusCode::BAD_GATEWAY, "upstream_unavailable", None),
         O::Truncated => (StatusCode::BAD_GATEWAY, "upstream_stream_truncated", None),
         O::UpstreamFailed => (StatusCode::BAD_GATEWAY, "upstream_response_failed", None),
@@ -2236,17 +2405,31 @@ fn responses_stream_outcome_response(
         ),
         O::BlockedByL5a => (StatusCode::FORBIDDEN, "content_policy_block", Some("L5a")),
     };
-    let message = match status {
-        StatusCode::FORBIDDEN => "request blocked by content policy",
-        StatusCode::SERVICE_UNAVAILABLE => "service unavailable (guardrail layer error)",
-        StatusCode::TOO_MANY_REQUESTS => "too many concurrent Responses streams",
-        StatusCode::GATEWAY_TIMEOUT => "Responses stream timed out",
-        _ => "upstream stream rejected",
+    // Messages are keyed on the outcome code, never on the status alone.
+    let message = match code {
+        "content_policy_block" => "request blocked by content policy",
+        "output_policy_failure" => "service unavailable (guardrail layer error)",
+        "responses_stream_config_mismatch" => "service unavailable (guardrail layer error)",
+        "responses_stream_concurrency_limit" => "too many concurrent Responses streams",
+        "responses_stream_wall_clock_timeout" | "responses_stream_idle_timeout" => {
+            "Responses stream timed out"
+        }
+        "upstream_unavailable" => "upstream request failed",
+        "upstream_stream_truncated" => "upstream stream ended early",
+        "upstream_response_failed" => "upstream response failed",
+        _ => "invalid upstream stream",
     };
+    let mut body = adapter.serialize_error(message, status.as_u16());
+    if code == "upstream_response_failed" {
+        body = serde_json::to_vec(&serde_json::json!({
+            "error": {"message": message, "type": "upstream_error", "code": null}
+        }))
+        .unwrap_or(body);
+    }
     ProxyResponse {
         status,
         headers: responses_error_headers(code, layer),
-        body: Body::from(adapter.serialize_error(message, status.as_u16())),
+        body: Body::from(body),
     }
 }
 
@@ -2367,6 +2550,60 @@ impl EngineUpstreamClient {
 
     /// L1 over the projected basis. Returns a response to send immediately
     /// (fail closed), or records an enforced block in `pending_block`.
+    /// Collect every enforceable generalist breach (the shipped enforced
+    /// predicate: any breaching window of any view of a message outside the
+    /// tool-definition class) and run the passage gate on all of them. Every
+    /// failure, including a panic, keeps the original block.
+    fn l1_passage_gate_report(
+        &self,
+        gate: &dyn L1PassageGate,
+        threshold: f64,
+        dual_result: &crate::layers::l1_harness::L1DualViewResult,
+        scan_views: &dyn crate::normalize::L0DualScanView,
+        scan_classes: &[ScanContentClass],
+    ) -> GateReport {
+        let collected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut breaches = Vec::new();
+            for b in &dual_result.breaches {
+                if scan_classes
+                    .get(b.message_index)
+                    .is_some_and(|class| *class == ScanContentClass::ToolDefinition)
+                {
+                    continue;
+                }
+                let messages = match b.view {
+                    crate::normalize::L0ScanView::PreHtml => scan_views.pre_html_messages(),
+                    crate::normalize::L0ScanView::HtmlStripped => {
+                        scan_views.html_stripped_messages()
+                    }
+                };
+                let content = messages.get(b.message_index)?.content.as_str();
+                let text = match b.window {
+                    Some(w) => crate::layers::l1_passage_gate::char_slice(
+                        content,
+                        w.start_char,
+                        w.end_char,
+                    )?,
+                    None => content,
+                };
+                breaches.push(GateBreach {
+                    message_index: b.message_index,
+                    role: b.role.clone(),
+                    view: b.view,
+                    window: b.window,
+                    effective_raw: b.outcome.effective_raw,
+                    text,
+                });
+            }
+            Some(breaches)
+        }));
+        match collected {
+            Ok(Some(breaches)) => run_gate(gate, threshold, &breaches),
+            Ok(None) => GateReport::kept_on_error("breach_text_unavailable"),
+            Err(_) => GateReport::kept_on_error("gate_panic"),
+        }
+    }
+
     fn projected_l1(
         &self,
         inputs: &[crate::provenance::ProjectedInput],
@@ -2915,6 +3152,7 @@ impl EngineUpstreamClient {
     fn handle_responses_non_streaming_response(
         &self,
         upstream_status: StatusCode,
+        retry_after: Option<&HeaderValue>,
         body: &Bytes,
     ) -> ProcessedResponse {
         use responses::{enforce_non_streaming_responses, ResponsesOutputDecision};
@@ -2938,6 +3176,19 @@ impl EngineUpstreamClient {
                 "invalid_upstream_response",
                 None,
             ),
+            ResponsesOutputDecision::UpstreamError(summary) => {
+                let summary = summary.with_retry_after(retry_after);
+                tracing::info!(
+                    upstream_status = summary.upstream_status,
+                    upstream_code = summary.code.as_ref().map(|c| c.as_str()),
+                    "Responses upstream returned an error; reported to client unchanged in status"
+                );
+                ProcessedResponse {
+                    status_override: Some(summary.client_status()),
+                    body: Bytes::from(summary.body()),
+                    extra_headers: Some(summary.headers()),
+                }
+            }
             ResponsesOutputDecision::BlockedByL3Outbound => responses_processed_error(
                 adapter.as_ref(),
                 StatusCode::FORBIDDEN,
@@ -2991,7 +3242,7 @@ fn responses_processed_error(
     } else if status == StatusCode::SERVICE_UNAVAILABLE {
         "service unavailable (guardrail layer error)"
     } else {
-        "upstream response rejected by output policy"
+        "invalid upstream response"
     };
     ProcessedResponse {
         status_override: Some(status),
@@ -4637,9 +4888,28 @@ pub fn build_engine_client_with_upstream_table(
     config: Arc<Config>,
     upstream_table: UpstreamTable,
 ) -> Result<EngineUpstreamClient, StartupError> {
+    build_engine_client_with_http(
+        config,
+        upstream_table,
+        Arc::new(ReqwestHttpSender::new(production_http_client())),
+    )
+}
+
+/// Production engine with an injected upstream sender (used by
+/// `parapet-replay` to rerun the inbound pipeline without network I/O).
+pub fn build_engine_client_with_http(
+    config: Arc<Config>,
+    upstream_table: UpstreamTable,
+    http: Arc<dyn HttpSender>,
+) -> Result<EngineUpstreamClient, StartupError> {
     let session_store: Option<Arc<dyn crate::session::SessionStore>> = None; // Sprint 2
 
     // L1: harness path for generalist, legacy scanner for ensemble.
+    let l1_passage_gate = match &config.policy.layers.l1 {
+        Some(l1) => crate::layers::l1_passage_gate::build_passage_gate(l1)
+            .map_err(StartupError::ModelMissing)?,
+        None => None,
+    };
     let (l1_model, l1_scanner): (Option<Arc<dyn L1Model>>, Option<Arc<dyn L1Scanner>>) =
         if let Some(l1_config) = &config.policy.layers.l1 {
             if l1_config.specialists.is_empty() {
@@ -4705,7 +4975,7 @@ pub fn build_engine_client_with_upstream_table(
 
     let deps = EngineDeps {
         config,
-        http: Arc::new(ReqwestHttpSender::new(production_http_client())),
+        http,
         resolver: Arc::new(EnvUpstreamResolver::from_table(upstream_table)),
         registry: Arc::new(DefaultProviderRegistry),
         normalizer: Arc::new(L0Normalizer::new()),
@@ -4723,6 +4993,7 @@ pub fn build_engine_client_with_upstream_table(
         signal_extractor: Arc::new(DefaultSignalExtractor::new()),
         verdict_combiner: Arc::new(DefaultVerdictCombiner::new()),
         emit_l1_signals: false,
+        l1_passage_gate,
     };
 
     Ok(EngineUpstreamClient::new_with(deps))
@@ -5144,6 +5415,11 @@ fn build_engine_client_with_runtime_and_file_fixture_and_upstream_v0(
 > {
     let session_store: Option<Arc<dyn crate::session::SessionStore>> = None;
 
+    let l1_passage_gate = match &config.policy.layers.l1 {
+        Some(l1) => crate::layers::l1_passage_gate::build_passage_gate(l1)
+            .map_err(StartupError::ModelMissing)?,
+        None => None,
+    };
     let (l1_model, l1_scanner): (Option<Arc<dyn L1Model>>, Option<Arc<dyn L1Scanner>>) =
         if let Some(l1_config) = &config.policy.layers.l1 {
             if l1_config.specialists.is_empty() {
@@ -5346,6 +5622,7 @@ fn build_engine_client_with_runtime_and_file_fixture_and_upstream_v0(
         signal_extractor: Arc::new(DefaultSignalExtractor::new()),
         verdict_combiner: Arc::new(DefaultVerdictCombiner::new()),
         emit_l1_signals: false,
+        l1_passage_gate,
     };
 
     Ok((
@@ -5503,6 +5780,16 @@ fn attach_evidence_headers(
 /// Attach L1 harness signals for eval observability.
 /// Serializes the full per-message signal set so offline sweeps can
 /// replay both block-threshold and delta-threshold logic exactly.
+/// Eval-only: the passage gate's report, alongside the L1 signals.
+fn attach_l1_gate_header(headers: &mut HeaderMap, report: &Option<GateReport>) {
+    let Some(report) = report else { return };
+    if let Ok(json) = serde_json::to_string(report) {
+        if let Ok(v) = json.parse() {
+            headers.insert("x-parapet-l1-gate", v);
+        }
+    }
+}
+
 fn attach_l1_signal_headers(headers: &mut HeaderMap, signals: &Option<Vec<L1Signal>>) {
     let signals = match signals {
         Some(s) if !s.is_empty() => s,

@@ -72,7 +72,7 @@ const MAX_TOOL_PROJECTION_BYTES: usize = 1_048_576;
 /// at decode time exactly like the Chat Completions and Anthropic adapters, and
 /// trust is assigned later by role):
 /// - `instructions` (string) -> `Role::System`
-/// - `tools[]` function tool -> `Role::System` whose content is the compact
+/// - `tools[]` function/custom tool -> `Role::System` whose content is the compact
 ///   JSON of the entire validated definition (name, description, strict, and
 ///   the full parameter schema). `tool_name` stays unset so no per-tool trust
 ///   override can apply.
@@ -94,7 +94,7 @@ const MAX_TOOL_PROJECTION_BYTES: usize = 1_048_576;
 /// - reasoning `encrypted_content`: opaque provider ciphertext that the
 ///   upstream decrypts back into model context. Any non-null value is refused
 ///   until it becomes inspectable.
-/// - non-`function` tools: hosted/custom/namespace tools carry model-visible
+/// - hosted/namespace tools carry model-visible
 ///   text or server-side behavior outside this decoder.
 ///
 /// JSON bytes (the body and every function_call `arguments` string) are read
@@ -130,9 +130,7 @@ impl<P: JsonParser> OpenAiResponsesDecoder<P> {
     ) -> Result<DecodedResponsesRequest, ProviderError> {
         let root = self.parser.parse(body).map_err(|e| match e {
             JsonParseError::Syntax(msg) => ProviderError::InvalidJson(msg),
-            JsonParseError::DuplicateKey => {
-                invalid("request body contains a duplicate object key")
-            }
+            JsonParseError::DuplicateKey => invalid("request body contains a duplicate object key"),
         })?;
         self.decode_value(&root)
     }
@@ -176,8 +174,8 @@ impl<P: JsonParser> OpenAiResponsesDecoder<P> {
             None | Some(Value::Null) => {}
             Some(Value::Array(tools)) => {
                 for (i, tool) in tools.iter().enumerate() {
-                    let projection = decode_function_tool(tool, &format!("tools[{i}]"))?;
-                    if tool_names.contains(&projection.name) {
+                    let projection = decode_tool_definition(tool, &format!("tools[{i}]"))?;
+                    if tool_names.iter().any(|(_, name)| name == &projection.name) {
                         return Err(invalid(format!("tools[{i}].name is a duplicate")));
                     }
                     tool_projection_units = tool_projection_units
@@ -188,7 +186,7 @@ impl<P: JsonParser> OpenAiResponsesDecoder<P> {
                         .checked_add(projection.projected_bytes)
                         .filter(|count| *count <= MAX_TOOL_PROJECTION_BYTES)
                         .ok_or_else(|| invalid("tool projection exceeds byte limit"))?;
-                    tool_names.push(projection.name);
+                    tool_names.push((projection.kind, projection.name));
                     tool_definition_indices.push(messages.len());
                     messages.push(projection.message);
                 }
@@ -376,50 +374,78 @@ pub(super) fn validate_text_config(value: &Value) -> Result<(), ProviderError> {
 // Tools
 // ---------------------------------------------------------------------------
 
-/// Scan-internal representation of one validated function tool.
-pub(super) struct FunctionToolProjection {
+/// Scan-internal representation of one validated function or custom tool.
+pub(super) struct ToolDefinitionProjection {
+    pub(super) kind: &'static str,
     pub(super) name: String,
     message: Message,
     unit_count: usize,
     projected_bytes: usize,
 }
 
-/// Validate one function tool and project the whole definition into an
+/// Validate one function/custom tool and project the whole definition into an
 /// aggregate `Role::System` message. Its deterministic unquoted leading block
 /// keeps every object key and string leaf visible to mention-aware L1 and
 /// decoded L3 scanning. The compact canonical JSON remains in the same message
 /// for structural coverage.
-pub(super) fn decode_function_tool(
+pub(super) fn decode_tool_definition(
     tool: &Value,
     at: &str,
-) -> Result<FunctionToolProjection, ProviderError> {
+) -> Result<ToolDefinitionProjection, ProviderError> {
     let obj = tool
         .as_object()
         .ok_or_else(|| invalid(format!("{at} must be an object")))?;
-    if required_string(obj, "type", at)? != "function" {
-        return Err(invalid(format!("{at} has an unsupported tool type")));
-    }
-    allow_keys(
-        obj,
-        &["type", "name", "description", "parameters", "strict"],
-        at,
-    )?;
+    let kind = match required_string(obj, "type", at)? {
+        "function" => "function",
+        "custom" => "custom",
+        _ => return Err(invalid(format!("{at} has an unsupported tool type"))),
+    };
     let name = required_string(obj, "name", at)?;
     if name.is_empty() {
         return Err(invalid(format!("{at}.name must be non-empty")));
     }
     optional_string(obj, "description", at)?;
-    match obj.get("parameters") {
-        None | Some(Value::Null) | Some(Value::Object(_)) => {}
-        Some(_) => {
-            return Err(invalid(format!(
-                "{at}.parameters must be an object or null"
-            )))
+    if kind == "function" {
+        allow_keys(
+            obj,
+            &["type", "name", "description", "parameters", "strict"],
+            at,
+        )?;
+        match obj.get("parameters") {
+            None | Some(Value::Null) | Some(Value::Object(_)) => {}
+            Some(_) => {
+                return Err(invalid(format!(
+                    "{at}.parameters must be an object or null"
+                )))
+            }
         }
-    }
-    match obj.get("strict") {
-        None | Some(Value::Null) | Some(Value::Bool(_)) => {}
-        Some(_) => return Err(invalid(format!("{at}.strict must be a boolean or null"))),
+        match obj.get("strict") {
+            None | Some(Value::Null) | Some(Value::Bool(_)) => {}
+            Some(_) => return Err(invalid(format!("{at}.strict must be a boolean or null"))),
+        }
+    } else {
+        allow_keys(obj, &["type", "name", "description", "format"], at)?;
+        if let Some(format) = obj.get("format") {
+            let at = format!("{at}.format");
+            let format = format
+                .as_object()
+                .ok_or_else(|| invalid(format!("{at} must be an object")))?;
+            match required_string(format, "type", &at)? {
+                "text" => allow_keys(format, &["type"], &at)?,
+                "grammar" => {
+                    allow_keys(format, &["type", "syntax", "definition"], &at)?;
+                    enum_value(
+                        format
+                            .get("syntax")
+                            .ok_or_else(|| ProviderError::MissingField(format!("{at}.syntax")))?,
+                        &["lark", "regex"],
+                        &format!("{at}.syntax"),
+                    )?;
+                    required_string(format, "definition", &at)?;
+                }
+                _ => return Err(invalid(format!("{at} has an unsupported type"))),
+            }
+        }
     }
 
     let canonical =
@@ -429,7 +455,8 @@ pub(super) fn decode_function_tool(
     let projection = format!("{}\n\n{canonical}", text.join("\n"));
     let projected_bytes = projection.len();
     let unit_count = text.len();
-    Ok(FunctionToolProjection {
+    Ok(ToolDefinitionProjection {
+        kind,
         name: name.to_string(),
         message: Message::new(Role::System, projection),
         unit_count,
@@ -461,22 +488,25 @@ fn project_json_text(value: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// `tool_choice` may only name a mode or a function already declared in
+/// `tool_choice` may only name a mode or a matching kind/name already declared in
 /// `tools`, so it cannot introduce unscanned model-visible text.
 pub(super) fn validate_tool_choice(
     value: Option<&Value>,
-    tool_names: &[String],
+    tool_names: &[(&str, String)],
 ) -> Result<(), ProviderError> {
     match value {
         None | Some(Value::Null) => Ok(()),
         Some(v @ Value::String(_)) => enum_value(v, &["none", "auto", "required"], "tool_choice"),
         Some(Value::Object(obj)) => {
-            if required_string(obj, "type", "tool_choice")? != "function" {
+            let kind = required_string(obj, "type", "tool_choice")?;
+            if !matches!(kind, "function" | "custom") {
                 return Err(invalid("tool_choice has an unsupported type"));
             }
             allow_keys(obj, &["type", "name"], "tool_choice")?;
             let name = required_string(obj, "name", "tool_choice")?;
-            if !tool_names.iter().any(|n| n == name) {
+            if !tool_names.iter().any(|(candidate_kind, candidate_name)| {
+                *candidate_kind == kind && candidate_name == name
+            }) {
                 return Err(invalid("tool_choice.name does not match a declared tool"));
             }
             Ok(())
@@ -489,11 +519,7 @@ pub(super) fn validate_tool_choice(
 // Input items
 // ---------------------------------------------------------------------------
 
-fn decode_item(
-    parser: &dyn JsonParser,
-    item: &Value,
-    at: &str,
-) -> Result<Message, ProviderError> {
+fn decode_item(parser: &dyn JsonParser, item: &Value, at: &str) -> Result<Message, ProviderError> {
     let obj = item
         .as_object()
         .ok_or_else(|| invalid(format!("{at} must be an object")))?;
@@ -504,6 +530,8 @@ fn decode_item(
             "message" => decode_message_item(obj, at),
             "function_call" => decode_function_call(parser, obj, at),
             "function_call_output" => decode_function_call_output(obj, at),
+            "custom_tool_call" => decode_custom_call(obj, at),
+            "custom_tool_call_output" => decode_custom_call_output(obj, at),
             "reasoning" => decode_reasoning(obj, at),
             _ => Err(invalid(format!("{at} has an unsupported item type"))),
         },
@@ -511,8 +539,27 @@ fn decode_item(
     }
 }
 
+/// Assistant message `phase`: absent, null, or one of two fixed labels.
+pub(super) fn validate_phase(obj: &Map<String, Value>, at: &str) -> Result<(), ProviderError> {
+    nullable_enum(
+        obj.get("phase").unwrap_or(&Value::Null),
+        &["commentary", "final_answer"],
+        &format!("{at}.phase"),
+    )
+}
+
 fn decode_message_item(obj: &Map<String, Value>, at: &str) -> Result<Message, ProviderError> {
-    allow_keys(obj, &["type", "role", "content", "id", "status"], at)?;
+    // `phase` is a closed label on assistant messages only.
+    if obj.get("role").and_then(Value::as_str) == Some("assistant") {
+        allow_keys(
+            obj,
+            &["type", "role", "content", "id", "status", "phase"],
+            at,
+        )?;
+        validate_phase(obj, at)?;
+    } else {
+        allow_keys(obj, &["type", "role", "content", "id", "status"], at)?;
+    }
     optional_string(obj, "id", at)?;
     optional_string(obj, "status", at)?;
 
@@ -558,6 +605,87 @@ fn decode_function_call(
     Ok(msg)
 }
 
+/// Direct custom calls carry freeform text, never JSON arguments. Namespace
+/// and server/programmatic execution semantics remain outside this wire slice.
+pub(super) fn validate_custom_call_context(
+    obj: &Map<String, Value>,
+    at: &str,
+) -> Result<(), ProviderError> {
+    match obj.get("namespace") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) if s.is_empty() => {}
+        _ => return Err(invalid(format!("{at}.namespace is unsupported"))),
+    }
+    match obj.get("async") {
+        None | Some(Value::Bool(false)) => {}
+        _ => return Err(invalid(format!("{at}.async is unsupported"))),
+    }
+    match obj.get("caller") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(caller)) => {
+            allow_keys(caller, &["type"], &format!("{at}.caller"))?;
+            if required_string(caller, "type", &format!("{at}.caller"))? != "direct" {
+                return Err(invalid(format!("{at}.caller is unsupported")));
+            }
+        }
+        _ => return Err(invalid(format!("{at}.caller is unsupported"))),
+    }
+    Ok(())
+}
+
+fn decode_custom_call(obj: &Map<String, Value>, at: &str) -> Result<Message, ProviderError> {
+    allow_keys(
+        obj,
+        &[
+            "type",
+            "call_id",
+            "name",
+            "input",
+            "id",
+            "status",
+            "caller",
+            "namespace",
+            "async",
+        ],
+        at,
+    )?;
+    optional_string(obj, "id", at)?;
+    if let Some(status) = obj.get("status") {
+        nullable_enum(
+            status,
+            &["in_progress", "completed", "incomplete"],
+            &format!("{at}.status"),
+        )?;
+    }
+    validate_custom_call_context(obj, at)?;
+    let call_id = required_string(obj, "call_id", at)?;
+    let name = required_string(obj, "name", at)?;
+    if call_id.is_empty() || name.is_empty() {
+        return Err(invalid(format!("{at} has an empty call identity")));
+    }
+    let raw = required_string(obj, "input", at)?;
+    let mut message = Message::new(Role::Assistant, raw);
+    message.tool_calls.push(ToolCall {
+        id: call_id.to_owned(),
+        name: name.to_owned(),
+        arguments: serde_json::json!({"input": raw}),
+    });
+    Ok(message)
+}
+
+fn decode_custom_call_output(obj: &Map<String, Value>, at: &str) -> Result<Message, ProviderError> {
+    allow_keys(
+        obj,
+        &["type", "call_id", "output", "id", "status", "caller"],
+        at,
+    )?;
+    validate_custom_call_context(obj, at)?;
+    if required_string(obj, "call_id", at)?.is_empty() {
+        return Err(invalid(format!("{at}.call_id must be nonempty")));
+    }
+    decode_call_output_text(obj, at)
+}
+
 /// Parse a function_call `arguments` string through `parser`; `""` is `{}`.
 pub(super) fn parse_arguments(
     parser: &dyn JsonParser,
@@ -580,6 +708,10 @@ fn decode_function_call_output(
     at: &str,
 ) -> Result<Message, ProviderError> {
     allow_keys(obj, &["type", "call_id", "output", "id", "status"], at)?;
+    decode_call_output_text(obj, at)
+}
+
+fn decode_call_output_text(obj: &Map<String, Value>, at: &str) -> Result<Message, ProviderError> {
     optional_string(obj, "id", at)?;
     optional_string(obj, "status", at)?;
     let call_id = required_string(obj, "call_id", at)?.to_string();
@@ -842,8 +974,7 @@ pub(super) fn invalid(msg: impl Into<String>) -> ProviderError {
 }
 
 pub(super) fn allow_keys(
-    obj: &Map<String,
-    Value>,
+    obj: &Map<String, Value>,
     allowed: &[&str],
     at: &str,
 ) -> Result<(), ProviderError> {
@@ -867,8 +998,7 @@ pub(super) fn required_string<'a>(
 }
 
 pub(super) fn optional_string(
-    obj: &Map<String,
-    Value>,
+    obj: &Map<String, Value>,
     key: &str,
     at: &str,
 ) -> Result<(), ProviderError> {
@@ -1130,7 +1260,7 @@ mod tests {
             ),
             (
                 "custom tool output",
-                json!({"input": [{"type": "custom_tool_call_output", "call_id": "c", "output": "x"}]}),
+                json!({"input": [{"type": "custom_tool_call_output", "call_id": "c", "output": {"opaque": "x"}}]}),
             ),
             (
                 "unknown role",
@@ -1325,6 +1455,138 @@ mod tests {
     }
 
     #[test]
+    fn custom_lifecycle_request_history_scans_raw_input_and_result() {
+        let raw = "read double.py\nnot JSON {literal}";
+        let messages = decode(json!({"input": [
+            {"type": "custom_tool_call", "id": "ctc_read", "call_id": "call_read", "name": "read_source", "input": raw},
+            {"type": "custom_tool_call_output", "call_id": "call_read", "output": "source text"}
+        ]})).unwrap();
+        assert_eq!(messages[0].role, Role::Assistant);
+        assert_eq!(messages[0].content, raw);
+        assert_eq!(messages[0].tool_calls[0].arguments, json!({"input": raw}));
+        assert_eq!(messages[1].role, Role::Tool);
+        assert_eq!(messages[1].content, "source text");
+        assert_eq!(messages[1].tool_call_id.as_deref(), Some("call_read"));
+    }
+
+    #[test]
+    fn custom_tools_project_verbatim_text_and_require_matching_choice_kind() {
+        for format in [
+            None,
+            Some(json!({"type": "text"})),
+            Some(json!({"type": "grammar", "syntax": "regex", "definition": "[a-z]+"})),
+            Some(json!({"type": "grammar", "syntax": "lark", "definition": "start: \"word\""})),
+        ] {
+            let mut tool =
+                json!({"type": "custom", "name": "edit_snippet", "description": "Edit a snippet."});
+            if let Some(format) = format {
+                tool["format"] = format;
+            }
+            let projection = decode_tool_definition(&tool, "tools[0]").unwrap();
+            assert_eq!(projection.kind, "custom");
+            assert_eq!(projection.message.role, Role::System);
+            assert!(projection.message.content.ends_with(&tool.to_string()));
+            if let Some(grammar) = tool["format"]["definition"].as_str() {
+                assert!(projection
+                    .message
+                    .content
+                    .split("\n\n")
+                    .next()
+                    .unwrap()
+                    .contains(grammar));
+            }
+            assert!(decode(json!({"input": "hello", "tools": [tool.clone()],
+                "tool_choice": {"type": "custom", "name": "edit_snippet"}}))
+            .is_ok());
+            assert!(decode(json!({"input": "hello", "tools": [tool],
+                "tool_choice": {"type": "function", "name": "edit_snippet"}}))
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn malformed_custom_formats_and_cross_kind_duplicate_names_are_refused() {
+        for format in [
+            json!(null),
+            json!("text"),
+            json!({}),
+            json!({"type": "text", "definition": "x"}),
+            json!({"type": "grammar", "syntax": "invalid", "definition": "x"}),
+            json!({"type": "grammar", "syntax": "lark"}),
+            json!({"type": "grammar", "syntax": "regex", "definition": 1}),
+        ] {
+            assert!(decode(json!({"input": "hello", "tools": [{"type": "custom", "name": "f", "format": format}]})).is_err());
+        }
+        assert!(decode(
+            json!({"input": "hello", "tools": [{"type": "function", "name": "f"},
+            {"type": "custom", "name": "f"}]})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn custom_grammar_counts_as_one_leaf_in_the_aggregate_unit_budget() {
+        let custom = json!({"type": "custom", "name": "c", "format": {
+            "type": "grammar", "syntax": "regex", "definition": "x"}});
+        let mut longer = custom.clone();
+        longer["format"]["definition"] = json!("x\n".repeat(50));
+        let units = decode_tool_definition(&custom, "tools[0]")
+            .unwrap()
+            .unit_count;
+        assert_eq!(units, 11, "all nonempty keys/leaves, grammar is one leaf");
+        assert_eq!(
+            decode_tool_definition(&longer, "tools[0]")
+                .unwrap()
+                .unit_count,
+            units
+        );
+        let mut function = json!({"type": "function", "name": "f", "parameters": {"enum": []}});
+        let overhead = units
+            + decode_tool_definition(&function, "tools[1]")
+                .unwrap()
+                .unit_count;
+        function["parameters"]["enum"] = json!(vec!["x"; MAX_TOOL_PROJECTION_UNITS - overhead]);
+        assert!(
+            decode(json!({"input": "hello", "tools": [custom.clone(), function.clone()]})).is_ok()
+        );
+        function["parameters"]["enum"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("x"));
+        assert!(decode(json!({"input": "hello", "tools": [custom, function]})).is_err());
+    }
+
+    #[test]
+    fn custom_grammar_obeys_the_inclusive_aggregate_byte_budget() {
+        let function = json!({"type": "function", "name": "f"});
+        let mut custom = json!({"type": "custom", "name": "c", "format": {
+            "type": "grammar", "syntax": "regex", "definition": "x"}});
+        let mut remaining = MAX_TOOL_PROJECTION_BYTES
+            - decode_tool_definition(&function, "tools[0]")
+                .unwrap()
+                .projected_bytes
+            - decode_tool_definition(&custom, "tools[1]")
+                .unwrap()
+                .projected_bytes;
+        let mut grammar = "x".to_owned();
+        if remaining % 2 == 1 {
+            grammar.push('"');
+            remaining -= 3;
+        }
+        grammar.push_str(&"x".repeat(remaining / 2));
+        custom["format"]["definition"] = json!(grammar);
+        let request = json!({"input": "hello", "tools": [function.clone(), custom.clone()]});
+        let messages = decode(request).unwrap();
+        assert_eq!(
+            messages[..2].iter().map(|m| m.content.len()).sum::<usize>(),
+            MAX_TOOL_PROJECTION_BYTES
+        );
+        grammar.push('x');
+        custom["format"]["definition"] = json!(grammar);
+        assert!(decode(json!({"input": "hello", "tools": [function, custom]})).is_err());
+    }
+
+    #[test]
     fn function_tool_text_projection_is_deterministic_unquoted_dfs() {
         let tool = function_tool(
             "safe_tool",
@@ -1341,7 +1603,7 @@ mod tests {
                 "required": ["path"]
             }),
         );
-        let projection = decode_function_tool(&tool, "tools[0]").unwrap();
+        let projection = decode_tool_definition(&tool, "tools[0]").unwrap();
         let (plain, canonical) = projection.message.content.split_once("\n\n").unwrap();
         let expected_units = [
             "description",
@@ -1366,10 +1628,7 @@ mod tests {
             "type",
             "function",
         ];
-        assert_eq!(
-            plain,
-            expected_units.join("\n")
-        );
+        assert_eq!(plain, expected_units.join("\n"));
         assert_eq!(serde_json::from_str::<Value>(canonical).unwrap(), tool);
     }
 
@@ -1485,7 +1744,10 @@ mod tests {
         );
         for m in msgs.iter().filter(|m| m.content.contains("\n\n{")) {
             let (plain, canonical) = m.content.split_once("\n\n").unwrap();
-            assert!(!plain.contains('"'), "Parapet adds no quoting to text projection");
+            assert!(
+                !plain.contains('"'),
+                "Parapet adds no quoting to text projection"
+            );
             assert!(!plain.is_empty() && canonical.starts_with('{'));
             assert!(m.tool_name.is_none() && m.tool_call_id.is_none());
         }
@@ -1588,10 +1850,6 @@ mod tests {
             (
                 "namespace tool",
                 json!([{"type": "namespace", "name": "ns", "description": INJECTION, "tools": []}]),
-            ),
-            (
-                "custom tool",
-                json!([{"type": "custom", "name": "c", "description": INJECTION}]),
             ),
             ("web_search tool", json!([{"type": "web_search"}])),
             (
@@ -1990,7 +2248,11 @@ mod tests {
         .unwrap();
         assert_eq!(msgs.first().map(|m| m.content.as_str()), Some("i"));
         assert_eq!(
-            msgs.iter().rev().take(4).map(|m| m.role.clone()).collect::<Vec<_>>(),
+            msgs.iter()
+                .rev()
+                .take(4)
+                .map(|m| m.role.clone())
+                .collect::<Vec<_>>(),
             vec![Role::Tool, Role::User, Role::System, Role::System]
         );
         assert_eq!(tool_projections(&msgs).len(), 1);
@@ -2028,9 +2290,8 @@ mod tests {
     /// expected fixed error for the duplicate body)
     fn duplicate_key_cases() -> Vec<(&'static str, String, String, String)> {
         let s = DUP_SENTINEL;
-        let tool = |fields: &str| {
-            format!(r#"{{"tools":[{{"type":"function",{fields}}}],"input":"hi"}}"#)
-        };
+        let tool =
+            |fields: &str| format!(r#"{{"tools":[{{"type":"function",{fields}}}],"input":"hi"}}"#);
         let body = BODY_DUPLICATE.to_string();
         vec![
             (
@@ -2047,13 +2308,17 @@ mod tests {
             ),
             (
                 "tool description",
-                tool(&format!(r#""name":"f","description":"ok","description":"{s}""#)),
+                tool(&format!(
+                    r#""name":"f","description":"ok","description":"{s}""#
+                )),
                 tool(r#""name":"f","description":"ok""#),
                 body.clone(),
             ),
             (
                 "tool description spelled with an escape",
-                tool(&format!(r#""name":"f","description":"ok","descr\u0069ption":"{s}""#)),
+                tool(&format!(
+                    r#""name":"f","description":"ok","descr\u0069ption":"{s}""#
+                )),
                 tool(r#""name":"f","description":"ok""#),
                 body.clone(),
             ),
@@ -2078,7 +2343,9 @@ mod tests {
                 tool(&format!(
                     r#""name":"f","parameters":{{"properties":{{"x":{{"items":{{"description":"ok","description":"{s}"}}}}}}}}"#
                 )),
-                tool(r#""name":"f","parameters":{"properties":{"x":{"items":{"description":"ok"}}}}"#),
+                tool(
+                    r#""name":"f","parameters":{"properties":{"x":{"items":{"description":"ok"}}}}"#,
+                ),
                 body.clone(),
             ),
             (
@@ -2173,7 +2440,10 @@ mod tests {
             ]
         }"#;
         let msgs = decode_raw(body).unwrap();
-        let user = msgs.iter().find(|message| message.content == "onetwo").unwrap();
+        let user = msgs
+            .iter()
+            .find(|message| message.content == "onetwo")
+            .unwrap();
         assert_eq!(user.role, Role::User);
         let function_call = msgs
             .iter()
@@ -2202,7 +2472,10 @@ mod tests {
         }
         for bad in ["{} x", "{\"a\":}", "", "[1,]"] {
             assert!(
-                matches!(StrictJsonParser.parse(bad.as_bytes()), Err(JsonParseError::Syntax(_))),
+                matches!(
+                    StrictJsonParser.parse(bad.as_bytes()),
+                    Err(JsonParseError::Syntax(_))
+                ),
                 "{bad:?}"
             );
         }
@@ -2221,10 +2494,7 @@ mod tests {
         let err = OpenAiResponsesDecoder::with_parser(RefusingParser)
             .decode_request(br#"{"input":"hi"}"#)
             .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            invalid(BODY_DUPLICATE).to_string()
-        );
+        assert_eq!(err.to_string(), invalid(BODY_DUPLICATE).to_string());
     }
 
     #[test]

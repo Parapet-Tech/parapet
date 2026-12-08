@@ -519,6 +519,7 @@ layers:
         signal_extractor: Arc::new(DefaultSignalExtractor::new()),
         verdict_combiner: Arc::new(DefaultVerdictCombiner::new()),
         emit_l1_signals: false,
+        l1_passage_gate: None,
     };
     (Arc::new(EngineUpstreamClient::new_with(deps)), probes)
 }
@@ -1405,6 +1406,7 @@ layers:
         signal_extractor: Arc::new(DefaultSignalExtractor::new()),
         verdict_combiner: Arc::new(DefaultVerdictCombiner::new()),
         emit_l1_signals: false,
+        l1_passage_gate: None,
     };
     let engine = Arc::new(EngineUpstreamClient::new_with(deps));
     let app = build_router(engine);

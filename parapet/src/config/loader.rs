@@ -116,6 +116,8 @@ pub fn load_config(source: &dyn ConfigSource) -> Result<Config, ConfigError> {
     // Responses streaming runtime settings
     let responses_stream = ResponsesStreamConfig::resolve(raw.responses_stream)?;
 
+    let signal_log = raw.signal_log.map(resolve_signal_log).transpose()?;
+
     Ok(Config {
         policy: PolicyConfig {
             version: raw.parapet,
@@ -131,8 +133,35 @@ pub fn load_config(source: &dyn ConfigSource) -> Result<Config, ConfigError> {
             engine,
             environment: raw.environment.unwrap_or_default(),
             responses_stream,
+            signal_log,
         },
         contract_hash,
+    })
+}
+
+fn resolve_signal_log(
+    raw: super::raw::RawSignalLogConfig,
+) -> Result<crate::signal_log::SignalLogSettings, ConfigError> {
+    let dir = std::path::PathBuf::from(&raw.dir);
+    if !dir.is_absolute() {
+        return Err(ConfigError::Validation(
+            "signal_log.dir must be an absolute path".into(),
+        ));
+    }
+    let max_days = raw.max_days.unwrap_or(30);
+    let max_bytes = raw.max_bytes.unwrap_or(2 * 1024 * 1024 * 1024);
+    let queue_len = raw.queue_len.unwrap_or(1024);
+    if max_days == 0 || max_bytes == 0 || queue_len == 0 {
+        return Err(ConfigError::Validation(
+            "signal_log.max_days, max_bytes and queue_len must be positive".into(),
+        ));
+    }
+    Ok(crate::signal_log::SignalLogSettings {
+        dir,
+        capture_bodies: raw.capture_bodies.unwrap_or(false),
+        max_days,
+        max_bytes,
+        queue_len,
     })
 }
 
@@ -255,6 +284,51 @@ fn build_engine_config(raw: Option<raw::RawEngineConfig>) -> Result<EngineConfig
     })
 }
 
+/// Validate `layers.L1.passage_confirm`. The gate can only release generalist
+/// blocks, so any value that could widen its reach (non-finite numbers, a
+/// non-positive band) or silently disable it (unknown model) is rejected.
+fn validate_passage_confirm(
+    pc: raw::RawL1PassageConfirmConfig,
+    generalist_threshold: f64,
+    mode: &L1Mode,
+    specialists: &HashMap<String, L1SpecialistConfig>,
+) -> Result<L1PassageConfirmConfig, ConfigError> {
+    let err = |msg: String| Err(ConfigError::Validation(format!("L1 passage_confirm: {msg}")));
+    if !cfg!(feature = "eval") {
+        return err("is evaluation-only and not available in this build".to_string());
+    }
+    if !specialists.is_empty() {
+        return err("cannot be combined with L1 specialists (legacy ensemble)".to_string());
+    }
+    if *mode != L1Mode::Block {
+        return err("requires L1 mode block (the gate only reviews enforced blocks)".to_string());
+    }
+    if !generalist_threshold.is_finite() {
+        return err(format!("L1 threshold must be finite, got {generalist_threshold}"));
+    }
+    if !pc.band.is_finite() || pc.band <= 0.0 {
+        return err(format!("band must be finite and > 0, got {}", pc.band));
+    }
+    if !(generalist_threshold + pc.band).is_finite() {
+        return err("threshold + band overflows".to_string());
+    }
+    if !pc.threshold.is_finite() {
+        return err(format!("threshold must be finite, got {}", pc.threshold));
+    }
+    if !crate::layers::l1_passage_gate::KNOWN_PASSAGE_MODELS.contains(&pc.model.as_str()) {
+        return err(format!(
+            "unknown model \"{}\", expected one of {:?}",
+            pc.model,
+            crate::layers::l1_passage_gate::KNOWN_PASSAGE_MODELS
+        ));
+    }
+    Ok(L1PassageConfirmConfig {
+        model: pc.model,
+        band: pc.band,
+        threshold: pc.threshold,
+    })
+}
+
 fn build_layer_configs(raw: Option<raw::RawLayerConfigs>) -> Result<LayerConfigs, ConfigError> {
     let raw = match raw {
         Some(r) => r,
@@ -280,12 +354,17 @@ fn build_layer_configs(raw: Option<raw::RawLayerConfigs>) -> Result<LayerConfigs
                     (name, L1SpecialistConfig { threshold: raw_spec.threshold })
                 })
                 .collect();
+            let passage_confirm = l1
+                .passage_confirm
+                .map(|pc| validate_passage_confirm(pc, l1.threshold, &mode, &specialists))
+                .transpose()?;
             Ok(L1Config {
                 mode,
                 threshold: l1.threshold,
                 min_agree: l1.min_agree,
                 generalist_solo_threshold: l1.generalist_solo_threshold,
                 specialists,
+                passage_confirm,
             })
         })
         .transpose()?;
@@ -430,4 +509,91 @@ fn build_layer_configs(raw: Option<raw::RawLayerConfigs>) -> Result<LayerConfigs
         }),
         l4,
     })
+}
+
+#[cfg(test)]
+mod passage_confirm_tests {
+    use super::*;
+    use crate::config::StringSource;
+
+    fn load(l1_extra: &str, threshold: &str) -> Result<Config, ConfigError> {
+        load_config(&StringSource {
+            content: format!(
+                "parapet: v1\nlayers:\n  L1:\n    mode: block\n    threshold: {threshold}\n{l1_extra}"
+            ),
+        })
+    }
+
+    fn gate(model: &str, band: &str, threshold: &str) -> String {
+        format!(
+            "    passage_confirm:\n      model: {model}\n      band: {band}\n      threshold: {threshold}\n"
+        )
+    }
+
+    fn rejected(l1_extra: &str, threshold: &str, needle: &str) {
+        match load(l1_extra, threshold) {
+            Err(ConfigError::Validation(msg)) => assert!(msg.contains(needle), "{msg}"),
+            other => panic!("expected validation error containing {needle:?}, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "eval")]
+    #[test]
+    fn valid_gate_loads() {
+        let cfg = load(&gate("generalist", "1.5", "0.25"), "0.0").unwrap();
+        let pc = cfg.policy.layers.l1.unwrap().passage_confirm.unwrap();
+        assert_eq!(
+            pc,
+            L1PassageConfirmConfig {
+                model: "generalist".into(),
+                band: 1.5,
+                threshold: 0.25
+            }
+        );
+    }
+
+    #[test]
+    fn absent_gate_is_none() {
+        let cfg = load("", "0.0").unwrap();
+        assert!(cfg.policy.layers.l1.unwrap().passage_confirm.is_none());
+    }
+
+    #[cfg(feature = "eval")]
+    #[test]
+    fn invalid_values_are_rejected() {
+        for band in [".nan", ".inf", "-.inf", "0.0", "-1.0"] {
+            rejected(&gate("generalist", band, "0.0"), "0.0", "band");
+        }
+        for t in [".nan", ".inf", "-.inf"] {
+            rejected(&gate("generalist", "1.0", t), "0.0", "threshold must be finite");
+        }
+        for t in [".nan", ".inf", "-.inf"] {
+            rejected(&gate("generalist", "1.0", "0.0"), t, "L1 threshold must be finite");
+        }
+        rejected(&gate("generalist", "1.0e308", "0.0"), "1.0e308", "overflows");
+        rejected(&gate("pilot", "1.0", "0.0"), "0.0", "unknown model");
+        let both = format!(
+            "{}    specialists:\n      generalist:\n        threshold: 0.0\n",
+            gate("generalist", "1.0", "0.0")
+        );
+        rejected(&both, "0.0", "specialists");
+        let shadow = load_config(&StringSource {
+            content: format!(
+                "parapet: v1\nlayers:\n  L1:\n    mode: shadow\n    threshold: 0.0\n{}",
+                gate("generalist", "1.0", "0.0")
+            ),
+        });
+        match shadow {
+            Err(ConfigError::Validation(msg)) => assert!(msg.contains("mode block"), "{msg}"),
+            other => panic!("shadow mode must be rejected, got {other:?}"),
+        }
+        let extra = format!("{}      extra: 1\n", gate("generalist", "1.0", "0.0"));
+        assert!(load(&extra, "0.0").is_err(), "unknown gate fields are rejected");
+    }
+
+    #[cfg(not(feature = "eval"))]
+    #[test]
+    fn gate_is_refused_outside_eval_builds() {
+        rejected(&gate("generalist", "1.0", "0.0"), "0.0", "evaluation-only");
+    }
 }

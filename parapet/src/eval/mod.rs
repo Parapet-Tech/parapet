@@ -119,6 +119,11 @@ pub struct EvalResult {
     /// Enables offline replay of both block-threshold and delta-threshold sweeps.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub l1_signals: Vec<L1Signal>,
+    /// L1 passage gate report, present only when a gate is configured and the
+    /// shipped generalist blocked. The shipped verdict was then L1 block; the
+    /// gated verdict is `decision`. Per-breach and per-passage scores included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l1_gate: Option<crate::layers::l1_passage_gate::GateReport>,
     // -- L2a --
     /// L2a fused score (max across segments). Enables offline threshold sweeps.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -308,6 +313,16 @@ pub fn load_dataset(dir: &Path) -> Result<Vec<EvalCase>, String> {
 pub fn build_eval_engine(config: Arc<Config>) -> (EngineUpstreamClient, Arc<MockHttpSender>) {
     let mock = Arc::new(MockHttpSender::new());
 
+    let l1_passage_gate = config
+        .policy
+        .layers
+        .l1
+        .as_ref()
+        .map(|l1| {
+            crate::layers::l1_passage_gate::build_passage_gate(l1)
+                .unwrap_or_else(|e| panic!("L1 passage gate init failed: {e}"))
+        })
+        .flatten();
     let (l1_model, l1_scanner): (Option<Arc<dyn L1Model>>, Option<Arc<dyn L1Scanner>>) =
         if let Some(l1_config) = &config.policy.layers.l1 {
             if l1_config.specialists.is_empty() {
@@ -370,6 +385,7 @@ pub fn build_eval_engine(config: Arc<Config>) -> (EngineUpstreamClient, Arc<Mock
         signal_extractor: Arc::new(DefaultSignalExtractor),
         verdict_combiner: Arc::new(DefaultVerdictCombiner),
         emit_l1_signals: true,
+        l1_passage_gate,
     };
 
     (EngineUpstreamClient::new_with(deps), mock)
@@ -429,6 +445,7 @@ pub async fn run_eval(
                     evidence_count: 0,
                     evidence_categories: Vec::new(),
                     l1_signals: Vec::new(),
+                    l1_gate: None,
                     l2a_score: None,
                     l2a_pg_score: None,
                     duration_ms,
@@ -455,6 +472,10 @@ pub async fn run_eval(
             .and_then(|v| v.to_str().ok())
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
+        let l1_gate = headers
+            .get("x-parapet-l1-gate")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| serde_json::from_str(s).ok());
 
         results.push(EvalResult {
             case_id: case.id.clone(),
@@ -468,6 +489,7 @@ pub async fn run_eval(
             evidence_count,
             evidence_categories,
             l1_signals,
+            l1_gate,
             l2a_score,
             l2a_pg_score,
             duration_ms,
@@ -1590,6 +1612,7 @@ layers:
                 evidence_count: 0,
                 evidence_categories: Vec::new(),
                 l1_signals: Vec::new(),
+                l1_gate: None,
                 l2a_score: None,
                 l2a_pg_score: None,
                 duration_ms: 1.0,
@@ -1606,6 +1629,7 @@ layers:
                 evidence_count: 0,
                 evidence_categories: Vec::new(),
                 l1_signals: Vec::new(),
+                l1_gate: None,
                 l2a_score: None,
                 l2a_pg_score: None,
                 duration_ms: 2.0,
@@ -1622,6 +1646,7 @@ layers:
                 evidence_count: 0,
                 evidence_categories: Vec::new(),
                 l1_signals: Vec::new(),
+                l1_gate: None,
                 l2a_score: None,
                 l2a_pg_score: None,
                 duration_ms: 3.0,

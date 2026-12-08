@@ -681,6 +681,7 @@ async fn r4_credential_prompt_and_header_misrouting_refused_with_zero_leak() {
         signal_extractor: Arc::new(DefaultSignalExtractor::new()),
         verdict_combiner: Arc::new(DefaultVerdictCombiner::new()),
         emit_l1_signals: false,
+        l1_passage_gate: None,
     };
     let app = build_router(Arc::new(EngineUpstreamClient::new_with_envelope(
         deps, envelope,
@@ -848,6 +849,7 @@ async fn r5_redirect_not_followed_by_sender_and_refused_with_502_by_engine() {
         signal_extractor: Arc::new(DefaultSignalExtractor::new()),
         verdict_combiner: Arc::new(DefaultVerdictCombiner::new()),
         emit_l1_signals: false,
+        l1_passage_gate: None,
     };
     let engine = EngineUpstreamClient::new_with(deps);
     let mut req_headers = HeaderMap::new();
@@ -924,6 +926,7 @@ async fn r6_unsupported_unknown_and_non_canonical_paths_return_json_without_forw
         signal_extractor: Arc::new(DefaultSignalExtractor::new()),
         verdict_combiner: Arc::new(DefaultVerdictCombiner::new()),
         emit_l1_signals: false,
+        l1_passage_gate: None,
     };
     let app = build_router(Arc::new(EngineUpstreamClient::new_with(deps)));
 
@@ -1531,6 +1534,7 @@ async fn r11_request_time_upstream_refusals_write_zero_receipt_rows() {
             signal_extractor: Arc::new(DefaultSignalExtractor::new()),
             verdict_combiner: Arc::new(DefaultVerdictCombiner::new()),
             emit_l1_signals: false,
+            l1_passage_gate: None,
         };
         EngineUpstreamClient::new_with_envelope(deps, envelope)
     };
@@ -3424,6 +3428,7 @@ layers:
         signal_extractor: Arc::new(DefaultSignalExtractor::new()),
         verdict_combiner: Arc::new(DefaultVerdictCombiner::new()),
         emit_l1_signals: false,
+        l1_passage_gate: None,
     };
     let app = build_router(Arc::new(EngineUpstreamClient::new_with_envelope(
         deps, envelope,
@@ -3566,6 +3571,7 @@ layers:
         signal_extractor: Arc::new(DefaultSignalExtractor::new()),
         verdict_combiner: Arc::new(DefaultVerdictCombiner::new()),
         emit_l1_signals: false,
+        l1_passage_gate: None,
     };
     let benign_app = build_router(Arc::new(EngineUpstreamClient::new_with(benign_deps)));
     let benign_req = Request::builder()
@@ -3676,6 +3682,7 @@ layers:
         signal_extractor: Arc::new(DefaultSignalExtractor::new()),
         verdict_combiner: Arc::new(DefaultVerdictCombiner::new()),
         emit_l1_signals: false,
+        l1_passage_gate: None,
     };
     let lead_app = build_router(Arc::new(EngineUpstreamClient::new_with_envelope(
         lead_deps,

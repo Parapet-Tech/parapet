@@ -401,3 +401,13 @@ def test_evaluator_refuses_existing_report_before_command(temp_dir, returncode):
     with pytest.raises(FileExistsError):
         evaluator.evaluate(model_artifact=model, split_path=split, threshold=0.,
             split_name="calibration", output_dir=temp_dir / "run")
+
+
+def test_threshold_rewrite_refuses_passage_gate_configs(temp_dir):
+    from parapet_runner.runner import _set_l1_threshold
+    policy, _, _ = calibration_fixture(temp_dir)
+    gate = {"model": "generalist", "band": 1., "threshold": 0.}
+    source = {"layers": {"L1": {"mode": "block", "threshold": 0., "passage_confirm": gate}}}
+    for p in (None, policy):
+        with pytest.raises(ValueError, match="passage_confirm"):
+            _set_l1_threshold(source, 2., policy=p)

@@ -36,11 +36,12 @@ use super::responses::{
     JsonParser, StrictJsonParser,
 };
 use super::responses_output::{
-    decode_message_part, decode_response_value, non_empty_string, DecodedResponse,
-    EncryptedReasoningPolicy, OpaqueReasoningLimits, OutputItemKind, OutputView, ResponseStatus,
-    TextSegment, TextSegmentKind,
+    decode_message_part, decode_response_value, item_phase, non_empty_string,
+    DecodedResponse, EncryptedReasoningPolicy, OpaqueReasoningLimits, OutputItemKind, OutputView,
+    ResponseStatus, TextSegment, TextSegmentKind,
 };
-use super::ProviderError;
+use super::responses_refusal::{DecodeFault, DecodePlace};
+use super::{responses_labels, ProviderError};
 use crate::message::ToolCall;
 use serde_json::{Map, Value};
 
@@ -142,6 +143,21 @@ pub enum StreamEventKind {
         name: Option<String>,
         arguments: String,
     },
+    /// Incremental freeform input for a custom tool call.
+    CustomToolCallInputDelta {
+        item_id: String,
+        output_index: usize,
+        delta: String,
+    },
+    /// Complete freeform input; never parsed as JSON.
+    CustomToolCallInputDone {
+        item_id: String,
+        output_index: usize,
+        input: String,
+    },
+    /// `response.metadata`: the contents of `metadata` are not carried and
+    /// are never released.
+    ResponseMetadata { response_id: String },
     /// Top-level `error` event: shape validated, contents withheld.
     Error,
 }
@@ -202,6 +218,9 @@ impl StreamEventKind {
             TextDone { kind, .. } => text(kind, true),
             FunctionCallArgumentsDelta { .. } => "response.function_call_arguments.delta",
             FunctionCallArgumentsDone { .. } => "response.function_call_arguments.done",
+            CustomToolCallInputDelta { .. } => "response.custom_tool_call_input.delta",
+            CustomToolCallInputDone { .. } => "response.custom_tool_call_input.done",
+            ResponseMetadata { .. } => "response.metadata",
             Error => "error",
         }
     }
@@ -215,16 +234,18 @@ pub struct StreamItem {
     /// Text segments carried by the item, addressed at the event's
     /// `output_index`.
     pub texts: Vec<TextSegment>,
-    /// Present for `function_call` items. Arguments are strictly parsed; an
-    /// empty wire string (typical on `added`) parses as `{}`.
+    /// Present for function/custom call items. Function arguments are strict
+    /// JSON; custom input is exposed as the named string argument `input`.
     pub tool_call: Option<ToolCall>,
-    /// Exact `arguments` wire string of a `function_call` item, unparsed, for
-    /// later byte-equality checks against the streamed deltas.
+    /// Exact function `arguments` or custom `input` wire string, unparsed,
+    /// for later byte-equality checks against the streamed deltas.
     pub arguments: Option<String>,
     /// Whether a reasoning item carried a non-null `encrypted_content`
     /// (`""` included). Presence only: item-event values may rotate and are
     /// never retained here; the payload keeps them.
     pub has_encrypted_content: bool,
+    /// Validated message `phase`; null counts as absent.
+    pub message_phase: Option<&'static str>,
 }
 
 /// Decoder for OpenAI Responses SSE event payloads.
@@ -312,7 +333,8 @@ impl<P: JsonParser> StreamEventDecoder for OpenAiResponsesStreamDecoder<P> {
             return Err(invalid("event name does not match event type"));
         }
         let sequence_number = index_u64(&obj, "sequence_number")?;
-        let kind = self.decode_kind(&event_type, &mut obj)?;
+        let mut kind = self.decode_kind(&event_type, &mut obj)?;
+        order_labels(&mut kind, data)?;
         Ok(StreamEvent {
             sequence_number,
             kind,
@@ -361,6 +383,9 @@ impl<P: JsonParser> OpenAiResponsesStreamDecoder<P> {
         match event_type {
             "response.function_call_arguments.delta" => decode_arguments_delta(obj),
             "response.function_call_arguments.done" => decode_arguments_done(obj),
+            "response.custom_tool_call_input.delta" => decode_custom_input(obj, false),
+            "response.custom_tool_call_input.done" => decode_custom_input(obj, true),
+            "response.metadata" => decode_metadata(obj),
             "error" => decode_error(obj),
             _ => Err(invalid("event has an unsupported type")),
         }
@@ -414,6 +439,9 @@ impl<P: JsonParser> OpenAiResponsesStreamDecoder<P> {
             OutputItemKind::FunctionCall => {
                 Some(required_string(obj, "arguments", "event.item")?.to_string())
             }
+            OutputItemKind::CustomToolCall => {
+                Some(required_string(obj, "input", "event.item")?.to_string())
+            }
             _ => None,
         };
         Ok(StreamEventKind::OutputItem {
@@ -426,9 +454,36 @@ impl<P: JsonParser> OpenAiResponsesStreamDecoder<P> {
                 tool_call: view.tool_calls.pop(),
                 arguments,
                 has_encrypted_content: !view.encrypted.is_empty(),
+                message_phase: match kind {
+                    OutputItemKind::Message => item_phase(obj),
+                    _ => None,
+                },
             },
         })
     }
+}
+
+/// Put an event's labels in the order the released bytes carry them. The
+/// raw walk must find exactly the labels the decoder validated.
+fn order_labels(kind: &mut StreamEventKind, data: &[u8]) -> Result<(), ProviderError> {
+    use StreamEventKind::*;
+    let (labels, shape) = match kind {
+        ResponseCreated { response }
+        | ResponseInProgress { response }
+        | ResponseCompleted { response }
+        | ResponseIncomplete { response } => (response.labels_mut(), responses_labels::LIFECYCLE),
+        _ => return Ok(()),
+    };
+    let ordered = responses_labels::wire_order(data, shape)
+        .ok_or_else(|| invalid("event labels could not be ordered"))?;
+    let (mut found, mut validated) = (ordered.clone(), labels.clone());
+    found.sort();
+    validated.sort();
+    if found != validated {
+        return Err(invalid("event labels could not be ordered"));
+    }
+    *labels = ordered;
+    Ok(())
 }
 
 /// Which lifecycle event a `response.*` payload arrived as.
@@ -439,6 +494,38 @@ enum Lifecycle {
     Completed,
     Incomplete,
     Failed,
+}
+
+/// `response.metadata`: closed on the outside. The contents of `metadata` are
+/// provider-defined and change often, so they are not read here and never
+/// released; the collector writes an empty object in their place.
+fn decode_metadata(obj: &Map<String, Value>) -> Result<StreamEventKind, ProviderError> {
+    use DecodeFault::*;
+    use DecodePlace as P;
+    only_keys(
+        obj,
+        &["type", "sequence_number", "response_id", "metadata"],
+        P::Event,
+    )?;
+    let response_id = non_empty_string(obj, "response_id", "event")
+        .map_err(|_| ProviderError::RefusedAt(P::MetadataResponseId, WrongShape))?
+        .to_string();
+    if !obj.get("metadata").is_some_and(Value::is_object) {
+        return Err(ProviderError::RefusedAt(P::Metadata, WrongShape));
+    }
+    Ok(StreamEventKind::ResponseMetadata { response_id })
+}
+
+fn only_keys(
+    obj: &Map<String, Value>,
+    allowed: &[&str],
+    place: DecodePlace,
+) -> Result<(), ProviderError> {
+    if obj.keys().all(|k| allowed.contains(&k.as_str())) {
+        Ok(())
+    } else {
+        Err(ProviderError::RefusedAt(place, DecodeFault::UnsupportedKey))
+    }
 }
 
 fn decode_content_part(
@@ -630,6 +717,34 @@ fn decode_arguments_done(obj: &Map<String, Value>) -> Result<StreamEventKind, Pr
     })
 }
 
+fn decode_custom_input(
+    obj: &Map<String, Value>,
+    done: bool,
+) -> Result<StreamEventKind, ProviderError> {
+    let field = if done { "input" } else { "delta" };
+    allow_keys(
+        obj,
+        &["type", "sequence_number", "item_id", "output_index", field],
+        "event",
+    )?;
+    let item_id = non_empty_string(obj, "item_id", "event")?.to_owned();
+    let output_index = index(obj, "output_index")?;
+    let raw = required_string(obj, field, "event")?.to_owned();
+    Ok(if done {
+        StreamEventKind::CustomToolCallInputDone {
+            item_id,
+            output_index,
+            input: raw,
+        }
+    } else {
+        StreamEventKind::CustomToolCallInputDelta {
+            item_id,
+            output_index,
+            delta: raw,
+        }
+    })
+}
+
 /// Top-level `error`: validate shape, expose nothing.
 fn decode_error(obj: &Map<String, Value>) -> Result<StreamEventKind, ProviderError> {
     allow_keys(
@@ -705,6 +820,18 @@ mod tests {
 
     fn decode(name: Option<&str>, data: &str) -> Result<StreamEvent, ProviderError> {
         OpenAiResponsesStreamDecoder::new().decode_event(name, data.as_bytes())
+    }
+
+    #[test]
+    fn custom_lifecycle_input_events_accept_freeform_text() {
+        for payload in [
+            serde_json::json!({"type": "response.custom_tool_call_input.delta", "sequence_number": 1,
+                "item_id": "ctc_read", "output_index": 0, "delta": "not JSON {literal}"}),
+            serde_json::json!({"type": "response.custom_tool_call_input.done", "sequence_number": 2,
+                "item_id": "ctc_read", "output_index": 0, "input": "not JSON {literal}"}),
+        ] {
+            assert!(decode(None, &payload.to_string()).is_ok());
+        }
     }
 
     fn decode_value(name: &str, data: &Value) -> Result<StreamEvent, ProviderError> {
@@ -786,6 +913,7 @@ mod tests {
                     tool_call: None,
                     arguments: None,
                     has_encrypted_content: false,
+                    message_phase: None,
                 },
             }
         );

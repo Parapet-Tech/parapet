@@ -200,6 +200,7 @@ mod tests {
                 engine: EngineConfig::default(),
                 environment: "test".to_string(),
                 responses_stream: crate::config::ResponsesStreamConfig::default(),
+                signal_log: None,
             },
             contract_hash: "sha256:test".to_string(),
         }

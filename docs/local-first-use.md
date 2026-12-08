@@ -289,15 +289,51 @@ such as `127.0.0.1:9800`; point OpenCode's provider base URL at that listener
 through OpenCode's normal configuration. OpenCode owns and sends its
 subscription credentials; Parapet forwards them unchanged and never logs them.
 
+For agentic coding, trust the system role in the config:
+
+```yaml
+trust:
+  auto_untrusted_roles: ["tool"]
+  unknown_trust_policy:
+    system: trusted
+```
+
+Roles not listed stay untrusted, so user turns, assistant history (including
+function calls and reasoning items) and tool output keep full scanning.
+
+A config without a `trust` block treats every role as untrusted, so L1 scores
+OpenCode's own long developer prompt on every turn and can refuse ordinary
+coding turns.
+
+With `system: trusted`, system and developer messages (including Responses
+`instructions`) are trusted content:
+
+- L0 does not neutralize role markers in them.
+- L1 does not score them.
+- Trust-gated L3-inbound patterns and the untrusted-content length policy skip
+  them.
+- Ungated L3-inbound block patterns still apply to them.
+
+User turns, assistant history and tool output are unaffected. Responses tool
+definitions stay untrusted under any role policy, so they are still scanned
+(L1 on tool definitions remains shadow-only, as described below).
+
+Residual risk: OpenCode copies repository instruction files such as
+`AGENTS.md` into its developer message, so with this setting their text gets
+the trusted treatment above. A cloned untrusted repository can therefore
+place text there that only ungated L3 patterns see.
+
 For ordinary-mode streaming Responses requests (`POST /responses` or
 `POST /v1/responses` with `"stream": true`, the path stock OpenCode uses),
 a request carrying a ChatGPT subscription marker header (`chatgpt-account-id`,
-`originator`, `session-id`, or `x-codex-beta-features`) may reach only the
+`originator`, or `x-codex-beta-features`) may reach only the
 exact upstream URL `https://chatgpt.com/backend-api/codex/responses`. Any other
 resolved target is refused with HTTP 502
 `responses_subscription_target_refused` before upstream I/O. This check is
 scoped to that streaming path: non-streaming Responses and Chat Completions
 requests do not run it, and it is not a global credential target pin.
+`session-id` alone is not a marker: stock OpenCode's ChatGPT login sends it
+to `api.openai.com/v1` too, and it is forwarded unchanged.
 
 Status: this path is activated and validated by static review and tests, but
 the operator-credential R5 run has not yet been performed. Still open: the
@@ -322,12 +358,28 @@ in logs. The client and model are synthetic fixtures; this does not establish
 real OpenCode or subscription compatibility, agent task utility, or general
 injection detection coverage. No file tool is executed.
 
-Responses function-tool definitions are decoded into one scan-internal,
+Responses function and custom tool definitions are decoded into one scan-internal,
 untrusted System message per tool. The message contains a deterministic
 newline projection of every object key and string value, followed by the
 canonical JSON definition. These scan messages never change the request bytes
 forwarded upstream. Their expansion is bounded; oversized definitions fail
 with a fixed HTTP 400 response.
+
+Custom definitions accept an omitted format (text), explicit text format, or
+grammar format with `syntax: lark|regex` and a string `definition`. Grammar text,
+including quotes, is scanned verbatim and remains unchanged upstream. Names
+must be unique across both tool kinds, and a named `tool_choice` must match
+both kind and name. Format `null`, malformed grammar fields and unknown formats
+are refused.
+
+Direct custom calls and text results are supported in ordinary JSON and SSE
+Responses loops. Freeform `input` stays in its native wire field; constraints
+address it internally as the string argument `input`. Call history and results
+enter inbound scanning. Custom calls share function-call policy and byte budgets;
+their streamed input must match the done event, item and terminal snapshot
+exactly before release. Function arguments retain strict JSON validation.
+Nonempty namespaces, programmatic callers and asynchronous custom execution
+remain outside this direct-call path. No tool is executed by this inspection.
 
 The shipped L1 model is not calibrated on tool-definition text. L1 therefore
 scores these messages and emits its normal evidence, but a tool-definition L1

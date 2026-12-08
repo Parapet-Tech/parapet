@@ -490,6 +490,11 @@ def _set_l1_threshold(config: Mapping[str, Any], threshold: float, *, policy: Tr
     if not isinstance(l1_raw, Mapping):
         raise ValueError("Eval config L1 entry must be a mapping")
     l1 = dict(l1_raw)
+    if "passage_confirm" in l1:
+        # The passage gate's band is relative to the L1 threshold, and this
+        # path calibrates the legacy ensemble; evaluate passage configs with
+        # the gate-aware engine evaluator instead.
+        raise ValueError("L1 passage_confirm configs are not supported by runner threshold calibration")
     if policy is not None:
         if l1.get("mode") != "block":
             raise ValueError("runtime calibration requires L1 block mode")

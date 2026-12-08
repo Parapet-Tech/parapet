@@ -121,6 +121,7 @@ fn build_test_engine_with_scanner(
         signal_extractor: Arc::new(DefaultSignalExtractor),
         verdict_combiner: Arc::new(DefaultVerdictCombiner),
         emit_l1_signals: false,
+        l1_passage_gate: None,
     };
 
     EngineUpstreamClient::new_with(deps)

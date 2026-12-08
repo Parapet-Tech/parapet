@@ -27,7 +27,7 @@ pub use responses_stream::ResponsesStreamConfig;
 pub use source::{ConfigSource, FileSource, StringSource};
 pub use types::{
     ArgumentConstraints, Config, ContentPolicy, EngineConfig, FailureMode, L1Config, L1Mode,
-    L1SpecialistConfig, L2aConfig, L2aMode, L4Config, L4Mode, L4PatternCategory, LayerConfig,
+    L1PassageConfirmConfig, L1SpecialistConfig, L2aConfig, L2aMode, L4Config, L4Mode, L4PatternCategory, LayerConfig,
     LayerConfigs, PolicyConfig, RuntimeConfig, ToolConfig, TrustConfig,
 };
 

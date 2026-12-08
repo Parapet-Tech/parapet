@@ -58,6 +58,7 @@ fn bench_config() -> Config {
             engine: EngineConfig::default(),
             environment: String::new(),
             responses_stream: parapet::config::ResponsesStreamConfig::default(),
+            signal_log: None,
         },
         contract_hash: "sha256:bench".to_string(),
     }

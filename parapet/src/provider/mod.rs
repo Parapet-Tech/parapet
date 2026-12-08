@@ -19,7 +19,9 @@
 use crate::message::{Message, Role, ToolCall, TrustLevel};
 
 pub mod responses;
+mod responses_labels;
 pub mod responses_output;
+pub mod responses_refusal;
 pub mod responses_request;
 pub mod responses_sse;
 pub mod responses_stream;
@@ -43,6 +45,13 @@ pub enum ProviderError {
 
     #[error("invalid message format: {0}")]
     InvalidFormat(String),
+
+    /// A failed check named by closed enums only; carries no input text.
+    #[error("invalid message format: unsupported field or value")]
+    RefusedAt(
+        responses_refusal::DecodePlace,
+        responses_refusal::DecodeFault,
+    ),
 }
 
 // ---------------------------------------------------------------------------

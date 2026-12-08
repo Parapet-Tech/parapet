@@ -149,6 +149,7 @@ pub fn default_layer_configs() -> LayerConfigs {
             threshold: 0.0,
             min_agree: 2,
             generalist_solo_threshold: None,
+            passage_confirm: None,
             specialists: std::collections::HashMap::new(),
         }),
         l2a: None, // L2a requires explicit opt-in (model download + config)

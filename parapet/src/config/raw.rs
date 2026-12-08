@@ -58,6 +58,8 @@ pub struct RawConfig {
     pub environment: Option<String>,
     pub layers: Option<RawLayerConfigs>,
     pub responses_stream: Option<RawResponsesStreamConfig>,
+    /// Inbound-shadow signal recording. Absent: off.
+    pub signal_log: Option<RawSignalLogConfig>,
     /// If false, skip embedding default block patterns. Default: true.
     pub use_default_block_patterns: Option<bool>,
     /// If false, skip embedding default sensitive patterns. Default: true.
@@ -104,6 +106,23 @@ pub struct RawTrustConfig {
 pub struct RawEngineConfig {
     pub on_failure: Option<String>,
     pub timeout_ms: Option<u64>,
+}
+
+/// `signal_log` block: where to write `signal_record.v1` records.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawSignalLogConfig {
+    /// Absolute directory owned by the running user (created 0700).
+    pub dir: String,
+    /// Store each exact decoded request body (message text) for replay.
+    /// Default false; only for operator-selected runs.
+    pub capture_bodies: Option<bool>,
+    /// Retention by age in days (default 30).
+    pub max_days: Option<u32>,
+    /// Retention by total size in bytes (default 2 GB).
+    pub max_bytes: Option<u64>,
+    /// Bounded queue length; a full queue drops and counts (default 1024).
+    pub queue_len: Option<usize>,
 }
 
 /// OpenAI Responses streaming runtime block. Every field is optional; an
@@ -209,6 +228,19 @@ pub struct RawL1Config {
     /// Per-specialist threshold overrides. Key = specialist name.
     #[serde(default)]
     pub specialists: HashMap<String, RawL1SpecialistConfig>,
+    /// Passage confirmation gate (evaluation builds only). Mutually
+    /// exclusive with `specialists`.
+    #[serde(default)]
+    pub passage_confirm: Option<RawL1PassageConfirmConfig>,
+}
+
+/// Raw passage confirmation gate settings.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawL1PassageConfirmConfig {
+    pub model: String,
+    pub band: f64,
+    pub threshold: f64,
 }
 
 /// Per-specialist configuration in L1 ensemble.

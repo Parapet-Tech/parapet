@@ -33,6 +33,10 @@ use std::fmt;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) enum ResponsesOutputDecision {
     Allowed(Vec<u8>),
+    /// Upstream answered with a non-200 status: an ordinary upstream error,
+    /// reported as such (bounded), never as a policy decision.
+    UpstreamError(super::upstream_error::UpstreamErrorSummary),
+    /// A 200 body that does not decode as a Responses object.
     InvalidUpstream,
     BlockedByL3Outbound,
     BlockedByL5aToolArguments,
@@ -90,7 +94,9 @@ pub(super) fn enforce_non_streaming_responses(
     scanner: &dyn OutputScanner,
 ) -> ResponsesOutputDecision {
     if upstream_status != StatusCode::OK {
-        return ResponsesOutputDecision::InvalidUpstream;
+        return ResponsesOutputDecision::UpstreamError(
+            super::upstream_error::UpstreamErrorSummary::from_parts(upstream_status, body),
+        );
     }
 
     let decoded = match OpenAiResponsesOutputDecoder::new().decode_response(body) {
@@ -110,6 +116,12 @@ pub(super) fn enforce_non_streaming_responses(
 
     let on_panic = &config.runtime.engine.on_failure;
     match check_tool_calls_l5a(&decoded, config, scanner, on_panic) {
+        Ok(()) => {}
+        Err(PolicyRefusal::L5a) => return ResponsesOutputDecision::BlockedByL5aToolArguments,
+        Err(_) => return ResponsesOutputDecision::LayerFailure,
+    }
+
+    match check_labels_l5a(decoded.labels(), config, scanner, on_panic) {
         Ok(()) => {}
         Err(PolicyRefusal::L5a) => return ResponsesOutputDecision::BlockedByL5aToolArguments,
         Err(_) => return ResponsesOutputDecision::LayerFailure,
@@ -147,7 +159,8 @@ pub(super) fn enforce_non_streaming_responses(
 ///
 /// L5a scans, in order: every text segment in wire order, one exact
 /// concatenation of those segments (so a finding split across adjacent
-/// segments is caught), then each tool name, canonical arguments, and every
+/// segments is caught), then every provider-chosen label or map key from any
+/// event and their concatenation, then each tool name, canonical arguments, and every
 /// argument key and string leaf. Opaque reasoning `encrypted_content` is
 /// never a scanner input: the decoded response withholds it. Request-echo
 /// fields in lifecycle snapshots are client-origin bytes, not model output;
@@ -164,7 +177,13 @@ pub(super) fn enforce_streaming_responses(
         // The collector never finishes with these; refuse rather than trust it.
         return ResponsesStreamDecision::LayerFailure;
     };
-    match check_stream(stream.response(), config, evaluator, scanner) {
+    match check_stream(
+        stream.response(),
+        stream.labels(),
+        config,
+        evaluator,
+        scanner,
+    ) {
         Ok(()) => ResponsesStreamDecision::Release(canonical),
         Err(PolicyRefusal::L3Outbound) => ResponsesStreamDecision::BlockedByL3Outbound,
         Err(PolicyRefusal::L5a) => ResponsesStreamDecision::BlockedByL5a,
@@ -174,6 +193,7 @@ pub(super) fn enforce_streaming_responses(
 
 fn check_stream(
     response: &DecodedResponse,
+    labels: &[String],
     config: &Config,
     evaluator: &dyn ConstraintEvaluator,
     scanner: &dyn OutputScanner,
@@ -188,6 +208,7 @@ fn check_stream(
         aggregate.push_str(segment.text());
     }
     detect(scanner, &aggregate, config, &FailureMode::Closed)?;
+    check_labels_l5a(labels, config, scanner, &FailureMode::Closed)?;
     check_tool_calls_l5a(response, config, scanner, &FailureMode::Closed)
 }
 
@@ -227,6 +248,23 @@ fn l5a_enabled(config: &Config) -> bool {
         .l5a
         .as_ref()
         .is_some_and(|layer| layer.mode == "redact")
+}
+
+/// Detection-only scan of provider-chosen labels and map keys: each one, then
+/// their exact concatenation so a split value is caught. Never rewritten.
+fn check_labels_l5a(
+    labels: &[String],
+    config: &Config,
+    scanner: &dyn OutputScanner,
+    on_panic: &FailureMode,
+) -> Result<(), PolicyRefusal> {
+    for label in labels {
+        detect(scanner, label, config, on_panic)?;
+    }
+    if labels.len() > 1 {
+        detect(scanner, &labels.concat(), config, on_panic)?;
+    }
+    Ok(())
 }
 
 /// Arguments are complete, strictly parsed objects here. Keep the canonical
@@ -386,8 +424,41 @@ mod tests {
                 },
                 environment: "test".to_string(),
                 responses_stream: crate::config::ResponsesStreamConfig::default(),
+                signal_log: None,
             },
             contract_hash: "sha256:test".to_string(),
+        }
+    }
+
+    #[test]
+    fn non_streaming_labels_are_scanned_alone_and_joined() {
+        let (head, tail) = MARKER.split_at(8);
+        for (cyber, image, blocked) in [
+            ("daybreak_blue", "disabled", false),
+            (MARKER, "disabled", true),
+            ("daybreak_blue", MARKER, true),
+            (head, tail, true),
+        ] {
+            let mut body: Value = serde_json::from_slice(&response(false, false)).unwrap();
+            body["access_programs"] = serde_json::json!({ "cyber": cyber });
+            body["image"] = serde_json::json!({ "context_compression": image });
+            let decision = enforce_non_streaming_responses(
+                StatusCode::OK,
+                &serde_json::to_vec(&body).unwrap(),
+                &config(false, true, FailureMode::Closed),
+                &DslConstraintEvaluator::new(),
+                &L5aScanner,
+            );
+            assert_eq!(
+                decision == ResponsesOutputDecision::BlockedByL5aToolArguments,
+                blocked,
+                "{cyber} {image}"
+            );
+            assert_eq!(
+                matches!(decision, ResponsesOutputDecision::Allowed(_)),
+                !blocked,
+                "{cyber} {image}"
+            );
         }
     }
 
@@ -470,8 +541,26 @@ mod tests {
         let config = config(false, false, FailureMode::Open);
         let evaluator = DslConstraintEvaluator::new();
         let scanner = L5aScanner;
+        // A non-200 is an ordinary upstream error: bounded summary, no echo.
+        let result = enforce_non_streaming_responses(
+            StatusCode::UNAUTHORIZED,
+            MARKER.as_bytes(),
+            &config,
+            &evaluator,
+            &scanner,
+        );
+        assert_eq!(
+            result,
+            ResponsesOutputDecision::UpstreamError(
+                super::super::upstream_error::UpstreamErrorSummary::from_parts(
+                    StatusCode::UNAUTHORIZED,
+                    b""
+                )
+            )
+        );
+        assert!(!format!("{result:?}").contains(MARKER));
+
         for (status, body) in [
-            (StatusCode::UNAUTHORIZED, MARKER.as_bytes()),
             (StatusCode::OK, MARKER.as_bytes()),
             (
                 StatusCode::OK,
@@ -487,6 +576,83 @@ mod tests {
             assert_eq!(result, ResponsesOutputDecision::InvalidUpstream);
             assert!(!format!("{result:?}").contains(MARKER));
         }
+    }
+
+    #[test]
+    fn custom_lifecycle_policy_uses_name_and_raw_input_constraints() {
+        let body = |raw: &str| {
+            serde_json::to_vec(&serde_json::json!({"object": "response", "status": "completed", "output": [
+            {"type": "custom_tool_call", "id": "ctc_1", "call_id": "call_1", "name": "save_note", "input": raw}
+        ]})).unwrap()
+        };
+        let mut cfg = config(true, false, FailureMode::Closed);
+        cfg.policy
+            .tools
+            .get_mut("save_note")
+            .unwrap()
+            .constraints
+            .insert(
+                "input".to_owned(),
+                crate::config::ArgumentConstraints {
+                    type_check: Some("string".to_owned()),
+                    not_contains: Some(vec!["forbidden".to_owned()]),
+                    ..Default::default()
+                },
+            );
+        let safe = body("read source {freeform}");
+        let result = enforce_non_streaming_responses(
+            StatusCode::OK,
+            &safe,
+            &cfg,
+            &DslConstraintEvaluator::new(),
+            &L5aScanner,
+        );
+        assert!(matches!(result, ResponsesOutputDecision::Allowed(_)));
+        assert_eq!(
+            enforce_non_streaming_responses(
+                StatusCode::OK,
+                &body("forbidden"),
+                &cfg,
+                &DslConstraintEvaluator::new(),
+                &L5aScanner
+            ),
+            ResponsesOutputDecision::BlockedByL3Outbound
+        );
+        cfg.policy.tools.get_mut("save_note").unwrap().allowed = false;
+        assert_eq!(
+            enforce_non_streaming_responses(
+                StatusCode::OK,
+                &safe,
+                &cfg,
+                &DslConstraintEvaluator::new(),
+                &L5aScanner
+            ),
+            ResponsesOutputDecision::BlockedByL3Outbound
+        );
+    }
+
+    #[test]
+    fn custom_lifecycle_l5a_scans_unescaped_quote_and_backslash_input() {
+        let canary = "secret\"quoted\\value";
+        let mut cfg = config(false, true, FailureMode::Closed);
+        cfg.policy.canary_tokens = vec![canary.to_owned()];
+        let body = serde_json::to_vec(&serde_json::json!({"object": "response", "status": "completed", "output": [
+            {"type": "custom_tool_call", "id": "ctc_1", "call_id": "call_1", "name": "save_note", "input": format!("prefix {canary} suffix")}
+        ]})).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&body).contains(canary),
+            "wire escaping control"
+        );
+        assert_eq!(
+            enforce_non_streaming_responses(
+                StatusCode::OK,
+                &body,
+                &cfg,
+                &DslConstraintEvaluator::new(),
+                &L5aScanner
+            ),
+            ResponsesOutputDecision::BlockedByL5aToolArguments
+        );
     }
 
     #[test]

@@ -799,6 +799,7 @@ mod tests {
             threshold: 0.0,
             min_agree: 1,
             generalist_solo_threshold: None,
+            passage_confirm: None,
             specialists: HashMap::new(),
         }
     }
@@ -912,6 +913,7 @@ mod tests {
             threshold: 99999.0,
             min_agree: 1,
             generalist_solo_threshold: None,
+            passage_confirm: None,
             specialists: HashMap::new(),
         };
         let messages = vec![msg(
@@ -926,6 +928,7 @@ mod tests {
             threshold: -99999.0,
             min_agree: 1,
             generalist_solo_threshold: None,
+            passage_confirm: None,
             specialists: HashMap::new(),
         };
         let messages = vec![msg(Role::User, "hello world")];
@@ -945,6 +948,7 @@ mod tests {
             threshold: -99999.0,
             min_agree: 1,
             generalist_solo_threshold: None,
+            passage_confirm: None,
             specialists: HashMap::new(),
         };
 
@@ -1088,6 +1092,7 @@ mod tests {
             threshold: 0.0,
             min_agree: 1, // OR logic for unit tests
             generalist_solo_threshold: None,
+            passage_confirm: None,
             specialists: specialists.clone(),
         };
         (specialists, config)
@@ -1312,6 +1317,7 @@ mod tests {
             threshold: 0.0,
             min_agree: 1,
             generalist_solo_threshold: None,
+            passage_confirm: None,
             specialists: specialists.clone(),
         };
         let scanner = EnsembleL1Scanner::new(&specialists, 1, None);
@@ -1357,7 +1363,7 @@ mod tests {
         ]);
         let config = L1Config {
             mode: crate::config::L1Mode::Block, threshold: 0.0,
-            min_agree: 2, generalist_solo_threshold: Some(100.0),
+            min_agree: 2, generalist_solo_threshold: Some(100.0), passage_confirm: None,
             specialists: specialists.clone(),
         };
         let scan = |entries: &HashMap<String, L1SpecialistConfig>, solo| {
@@ -1424,6 +1430,7 @@ mod tests {
             threshold: 0.0,
             min_agree: 2, // ignored — asymmetric routing overrides
             generalist_solo_threshold: Some(2.0),
+            passage_confirm: None,
             specialists: specialists.clone(),
         };
         (specialists, config)
@@ -1507,6 +1514,7 @@ mod tests {
             threshold: 0.0,
             min_agree: 7, // Require ALL 6 to agree — effectively impossible
             generalist_solo_threshold: None,
+            passage_confirm: None,
             specialists: specialists.clone(),
         };
         let scanner = EnsembleL1Scanner::new(&specialists, 7, None);

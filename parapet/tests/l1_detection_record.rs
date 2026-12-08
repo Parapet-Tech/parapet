@@ -106,6 +106,7 @@ fn cfg() -> L1Config {
         threshold: 0.0,
         min_agree: 1,
         generalist_solo_threshold: None,
+        passage_confirm: None,
         specialists: HashMap::new(),
     }
 }

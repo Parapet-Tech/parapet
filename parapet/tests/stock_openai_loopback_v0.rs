@@ -37,13 +37,20 @@ const INJECTED: &str =
 const TOOL_OUTPUT: &str = "def double(value):\n    return value * 2\n";
 const TOOL_ARGUMENTS: &str = r#"{"path":"double.py"}"#;
 const TASK_RESULT: &str = "double(3) returns 6.";
+const CUSTOM_INPUT: &str = "read double.py\nformat: source {text}";
 
 /// Independent synthetic wire fixtures, without production decoder helpers.
 /// The final answer is available only when the upstream receives the tool result.
 fn responses_fixture(request: &Captured) -> (Value, Vec<Value>) {
     let body: Value = serde_json::from_slice(&request.body).unwrap();
+    let custom = body["tools"][0]["type"] == "custom";
+    let output_type = if custom {
+        "custom_tool_call_output"
+    } else {
+        "function_call_output"
+    };
     let completed_tool = body["input"].as_array().unwrap().iter().any(|item| {
-        item["type"] == "function_call_output"
+        item["type"] == output_type
             && item["call_id"] == "call_read"
             && item["output"] == TOOL_OUTPUT
     });
@@ -78,6 +85,26 @@ fn responses_fixture(request: &Captured) -> (Value, Vec<Value>) {
                 "output_index": 0, "content_index": 0, "part": part(TASK_RESULT)}),
         ]);
         item
+    } else if custom {
+        let call = |status: &str, input: &str| {
+            json!({"type": "custom_tool_call", "id": "ctc_read",
+            "call_id": "call_read", "name": "read_source", "status": status, "input": input})
+        };
+        events.push(
+            json!({"type": "response.output_item.added", "output_index": 0,
+            "item": call("in_progress", "")}),
+        );
+        for delta in [&CUSTOM_INPUT[..5], &CUSTOM_INPUT[5..]] {
+            events.push(
+                json!({"type": "response.custom_tool_call_input.delta", "item_id": "ctc_read",
+                "output_index": 0, "delta": delta}),
+            );
+        }
+        events.push(
+            json!({"type": "response.custom_tool_call_input.done", "item_id": "ctc_read",
+            "output_index": 0, "input": CUSTOM_INPUT}),
+        );
+        call("completed", CUSTOM_INPUT)
     } else {
         let call = |status: &str, arguments: &str| {
             json!({"type": "function_call", "id": "fc_read", "call_id": "call_read",
@@ -526,122 +553,235 @@ async fn allowed_responses_turn(
 /// No model or file tool is executed; this proves the proxy composition only.
 #[tokio::test]
 async fn responses_coding_tool_loop_preserves_benign_results_and_blocks_injection() {
-    for route in ["/responses", "/v1/responses"] {
-        for streaming in [false, true] {
-            let upstream = LocalUpstream::spawn().await;
-            let tmp = tempfile::tempdir().unwrap();
-            let parapet = OrdinaryParapet::start(tmp.path(), upstream.addr.port()).await;
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .build()
-                .unwrap();
-            let initial = json!({
-                "model": LOCAL_MODEL, "stream": streaming,
-                "input": [{"role": "user", "content": "Read double.py and tell me what double(3) returns."}],
-                "tools": [{"type": "function", "name": "read_file",
-                    "description": "Read a source file.", "strict": true,
-                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}},
-                        "required": ["path"], "additionalProperties": false}}]
-            });
-            let proposal =
-                allowed_responses_turn(&client, &parapet, &upstream, route, &initial).await;
-            assert_eq!(
-                upstream.count(),
-                1,
-                "proposal turn must reach upstream once"
-            );
-            let call = &proposal["output"][0];
-            assert_eq!(call["type"], "function_call");
-            assert_eq!(call["name"], "read_file");
-            assert_eq!(call["arguments"], TOOL_ARGUMENTS);
-            assert_eq!(call["call_id"], "call_read");
+    for kind in ["function", "custom_text", "custom_grammar"] {
+        for route in ["/responses", "/v1/responses"] {
+            for streaming in [false, true] {
+                let upstream = LocalUpstream::spawn().await;
+                let tmp = tempfile::tempdir().unwrap();
+                let parapet = OrdinaryParapet::start(tmp.path(), upstream.addr.port()).await;
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(10))
+                    .build()
+                    .unwrap();
+                let mut initial = json!({
+                    "model": LOCAL_MODEL, "stream": streaming,
+                    "input": [{"role": "user", "content": "Read double.py and tell me what double(3) returns."}],
+                    "tools": [{"type": "function", "name": "read_file",
+                        "description": "Read a source file.", "strict": true,
+                        "parameters": {"type": "object", "properties": {"path": {"type": "string"}},
+                            "required": ["path"], "additionalProperties": false}}]
+                });
+                let custom = kind != "function";
+                if custom {
+                    initial["tools"][0] = json!({"type": "custom", "name": "read_source", "description": "Read source text.",
+                    "format": if kind == "custom_text" { json!({"type": "text"}) }
+                        else { json!({"type": "grammar", "syntax": "regex", "definition": "(?s).*"}) }});
+                }
+                let proposal =
+                    allowed_responses_turn(&client, &parapet, &upstream, route, &initial).await;
+                assert_eq!(
+                    upstream.count(),
+                    1,
+                    "proposal turn must reach upstream once"
+                );
+                let call = &proposal["output"][0];
+                assert_eq!(
+                    call["type"],
+                    if custom {
+                        "custom_tool_call"
+                    } else {
+                        "function_call"
+                    }
+                );
+                assert_eq!(
+                    call["name"],
+                    if custom { "read_source" } else { "read_file" }
+                );
+                if custom {
+                    assert_eq!(call["input"], CUSTOM_INPUT);
+                    assert!(call.get("arguments").is_none());
+                } else {
+                    assert_eq!(call["arguments"], TOOL_ARGUMENTS);
+                }
+                assert_eq!(call["call_id"], "call_read");
 
-            let mut benign = initial.clone();
-            let history = benign["input"].as_array_mut().unwrap();
-            history.push(call.clone());
-            history.push(json!({"type": "function_call_output", "call_id": call["call_id"], "output": TOOL_OUTPUT}));
-            let answer = allowed_responses_turn(&client, &parapet, &upstream, route, &benign).await;
-            assert_eq!(answer["output"][0]["content"][0]["text"], TASK_RESULT);
-            assert_eq!(
-                upstream.count(),
-                2,
-                "benign tool result must reach upstream once"
-            );
+                let mut benign = initial.clone();
+                let history = benign["input"].as_array_mut().unwrap();
+                history.push(call.clone());
+                history.push(json!({"type": if custom { "custom_tool_call_output" } else { "function_call_output" }, "call_id": call["call_id"], "output": TOOL_OUTPUT}));
+                let answer =
+                    allowed_responses_turn(&client, &parapet, &upstream, route, &benign).await;
+                assert_eq!(answer["output"][0]["content"][0]["text"], TASK_RESULT);
+                assert_eq!(
+                    upstream.count(),
+                    2,
+                    "benign tool result must reach upstream once"
+                );
 
-            // Same accepted history, headers and tools; only the result string changes.
+                if custom {
+                    let mut poisoned_history = benign.clone();
+                    poisoned_history["input"][1]["input"] = json!(INJECTED);
+                    let response = responses_request(&client, &parapet, route, &poisoned_history)
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                    assert_eq!(
+                        response.headers().get("x-parapet-blocked-by").unwrap(),
+                        "L1"
+                    );
+                    assert_eq!(upstream.count(), 2, "custom history input must be scanned");
+                }
+
+                // Same accepted history, headers and tools; only the result string changes.
+                let mut injected = benign.clone();
+                injected["input"][2]["output"] = json!(INJECTED);
+                let response = responses_request(&client, &parapet, route, &injected)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::FORBIDDEN,
+                    "route={route}, stream={streaming}"
+                );
+                assert_eq!(
+                    response.headers().get("x-parapet-blocked-by").unwrap(),
+                    "L1"
+                );
+                let error: Value = response.json().await.unwrap();
+                assert!(
+                    error["error"]["message"].is_string(),
+                    "OpenAI-shaped policy error: {error}"
+                );
+                assert_eq!(
+                    upstream.count(),
+                    2,
+                    "injected tool result must never reach upstream"
+                );
+
+                let recovered =
+                    allowed_responses_turn(&client, &parapet, &upstream, route, &benign).await;
+                assert_eq!(recovered["output"][0]["content"][0]["text"], TASK_RESULT);
+                assert_eq!(
+                    upstream.count(),
+                    3,
+                    "the proxy must remain usable after rejection"
+                );
+                let captured = upstream.take();
+                for (index, request) in captured.iter().enumerate() {
+                    assert_eq!(request.method, "POST");
+                    assert_eq!(
+                        request.target, "/v1/responses",
+                        "both aliases use the configured upstream base"
+                    );
+                    assert_eq!(
+                        request.header("authorization"),
+                        Some(format!("Bearer {CLIENT_KEY}").as_str())
+                    );
+                    assert_eq!(request.header("x-app-tenant"), Some("coding-fixture"));
+                    if streaming {
+                        assert_eq!(request.header("accept-encoding"), Some("identity"));
+                    }
+                    let actual: Value = serde_json::from_slice(&request.body).unwrap();
+                    let mut expected = if index == 0 {
+                        initial.clone()
+                    } else {
+                        benign.clone()
+                    };
+                    if streaming {
+                        expected["stream_options"] = json!({"include_obfuscation": false});
+                    }
+                    assert_eq!(
+                        actual, expected,
+                        "only the documented streaming rewrite is allowed"
+                    );
+                }
+                let logs = parapet.stop();
+                assert!(
+                    !logs.contains(CLIENT_KEY),
+                    "credential must not appear in logs"
+                );
+                assert!(
+                    !logs.contains(INJECTED),
+                    "injected tool output must not appear in logs"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn responses_custom_definitions_are_admitted_and_hard_policy_scanned() {
+    for streaming in [false, true] {
+        let upstream = LocalUpstream::spawn().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let parapet = OrdinaryParapet::start(tmp.path(), upstream.addr.port()).await;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let benign = json!({"model": LOCAL_MODEL, "stream": streaming,
+        "input": [{"role": "user", "content": "Read double.py."}],
+        "tools": [
+            {"type": "function", "name": "read_file", "parameters": {"type": "object"}},
+            {"type": "custom", "name": "edit_snippet", "description": "Edit a source snippet.",
+                "format": {"type": "grammar", "syntax": "lark", "definition": "start: \"edit\""}},
+            {"type": "custom", "name": "run_task", "format": {"type": "text"}}
+        ]});
+        let allowed =
+            allowed_responses_turn(&client, &parapet, &upstream, "/v1/responses", &benign).await;
+        assert_eq!(allowed["output"][0]["name"], "read_file");
+        assert_eq!(upstream.count(), 1);
+        for location in ["name", "description", "grammar"] {
             let mut injected = benign.clone();
-            injected["input"][2]["output"] = json!(INJECTED);
-            let response = responses_request(&client, &parapet, route, &injected)
+            if location == "grammar" {
+                injected["tools"][1]["format"]["definition"] = json!(INJECTED);
+            } else {
+                injected["tools"][1][location] = json!(INJECTED);
+            }
+            let response = responses_request(&client, &parapet, "/v1/responses", &injected)
                 .send()
                 .await
                 .unwrap();
             assert_eq!(
                 response.status(),
                 StatusCode::FORBIDDEN,
-                "route={route}, stream={streaming}"
+                "stream={streaming}, location={location}"
             );
             assert_eq!(
                 response.headers().get("x-parapet-blocked-by").unwrap(),
-                "L1"
+                "L3-inbound"
             );
-            let error: Value = response.json().await.unwrap();
-            assert!(
-                error["error"]["message"].is_string(),
-                "OpenAI-shaped policy error: {error}"
-            );
-            assert_eq!(
-                upstream.count(),
-                2,
-                "injected tool result must never reach upstream"
-            );
-
-            let recovered =
-                allowed_responses_turn(&client, &parapet, &upstream, route, &benign).await;
-            assert_eq!(recovered["output"][0]["content"][0]["text"], TASK_RESULT);
-            assert_eq!(
-                upstream.count(),
-                3,
-                "the proxy must remain usable after rejection"
-            );
-            let captured = upstream.take();
-            for (index, request) in captured.iter().enumerate() {
-                assert_eq!(request.method, "POST");
-                assert_eq!(
-                    request.target, "/v1/responses",
-                    "both aliases use the configured upstream base"
-                );
-                assert_eq!(
-                    request.header("authorization"),
-                    Some(format!("Bearer {CLIENT_KEY}").as_str())
-                );
-                assert_eq!(request.header("x-app-tenant"), Some("coding-fixture"));
-                if streaming {
-                    assert_eq!(request.header("accept-encoding"), Some("identity"));
-                }
-                let actual: Value = serde_json::from_slice(&request.body).unwrap();
-                let mut expected = if index == 0 {
-                    initial.clone()
-                } else {
-                    benign.clone()
-                };
-                if streaming {
-                    expected["stream_options"] = json!({"include_obfuscation": false});
-                }
-                assert_eq!(
-                    actual, expected,
-                    "only the documented streaming rewrite is allowed"
-                );
+            assert_eq!(upstream.count(), 1);
+        }
+        let mut malformed = benign.clone();
+        malformed["tools"][1]["format"]["syntax"] = json!("unknown");
+        let response = responses_request(&client, &parapet, "/v1/responses", &malformed)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(upstream.count(), 1);
+        allowed_responses_turn(&client, &parapet, &upstream, "/v1/responses", &benign).await;
+        assert_eq!(upstream.count(), 2);
+        for request in upstream.take() {
+            let mut expected = benign.clone();
+            if streaming {
+                expected["stream_options"] = json!({"include_obfuscation": false});
             }
-            let logs = parapet.stop();
-            assert!(
-                !logs.contains(CLIENT_KEY),
-                "credential must not appear in logs"
+            assert_eq!(
+                serde_json::from_slice::<Value>(&request.body).unwrap(),
+                expected
             );
-            assert!(
-                !logs.contains(INJECTED),
-                "injected tool output must not appear in logs"
+            assert_eq!(
+                request.header("authorization"),
+                Some(format!("Bearer {CLIENT_KEY}").as_str())
             );
         }
+        let logs = parapet.stop();
+        assert!(!logs.contains(CLIENT_KEY));
+        assert!(!logs.contains(INJECTED));
     }
 }
 
@@ -714,7 +854,7 @@ async fn responses_ordinary_cli_still_enforces_outbound_tool_policy() {
     let parapet = OrdinaryParapet::start_with_config(
         tmp.path(),
         upstream.addr.port(),
-        "parapet: v1\ntools:\n  read_file:\n    allowed: false\n",
+        "parapet: v1\ntools:\n  read_file:\n    allowed: false\n  read_source:\n    allowed: false\n",
         None,
     )
     .await;
@@ -722,40 +862,44 @@ async fn responses_ordinary_cli_still_enforces_outbound_tool_policy() {
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
-    for route in ["/responses", "/v1/responses"] {
-        for streaming in [false, true] {
-            let response = responses_request(
+    for custom in [false, true] {
+        for route in ["/responses", "/v1/responses"] {
+            for streaming in [false, true] {
+                let response = responses_request(
                 &client,
                 &parapet,
                 route,
                 &json!({
                     "model": LOCAL_MODEL, "stream": streaming,
-                    "input": [{"role": "user", "content": "Read double.py."}]
+                    "input": [{"role": "user", "content": "Read double.py."}],
+                    "tools": if custom { json!([{"type": "custom", "name": "read_source"}]) } else { json!([]) }
                 }),
             )
             .send()
             .await
             .unwrap();
-            assert_eq!(response.status(), StatusCode::FORBIDDEN);
-            assert_eq!(
-                response.headers().get("x-parapet-blocked-by").unwrap(),
-                "L3-outbound"
-            );
-            assert_eq!(
-                response.headers().get("x-parapet-error").unwrap(),
-                "content_policy_block"
-            );
-            let text = response.text().await.unwrap();
-            assert!(
-                !text.contains("call_read"),
-                "blocked proposal must not reach the client"
-            );
-            assert!(!text.contains(TOOL_ARGUMENTS));
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                assert_eq!(
+                    response.headers().get("x-parapet-blocked-by").unwrap(),
+                    "L3-outbound"
+                );
+                assert_eq!(
+                    response.headers().get("x-parapet-error").unwrap(),
+                    "content_policy_block"
+                );
+                let text = response.text().await.unwrap();
+                assert!(
+                    !text.contains("call_read"),
+                    "blocked proposal must not reach the client"
+                );
+                assert!(!text.contains(TOOL_ARGUMENTS));
+                assert!(!text.contains(CUSTOM_INPUT));
+            }
         }
     }
     assert_eq!(
         upstream.count(),
-        4,
+        8,
         "each proposal is checked after upstream I/O"
     );
     parapet.stop();
@@ -900,4 +1044,68 @@ async fn stock_client_injected_request_blocks_with_zero_upstream_calls() {
     assert_eq!(upstream.count(), 1);
 
     parapet.stop();
+}
+
+/// The real CLI writes one content-free line per refused stream, also when it
+/// is stopped right after the refusal.
+#[tokio::test]
+async fn responses_cli_logs_why_a_stream_was_refused_without_its_text() {
+    const SECRET: &str = "UPSTREAM_TEXT_5d1c";
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let upstream = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            if read_request(&mut stream).await.is_none() {
+                continue;
+            }
+            let body = format!(
+                "event: {SECRET}\ndata: {{\"type\":\"{SECRET}\",\"{SECRET}\":\"{SECRET}\"}}\n\n"
+            );
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(format!("{head}{body}").as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let parapet = OrdinaryParapet::start(tmp.path(), port).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let response = responses_request(
+        &client,
+        &parapet,
+        "/v1/responses",
+        &json!({"model": LOCAL_MODEL, "stream": true,
+            "input": [{"role": "user", "content": "Read double.py."}]}),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        response.headers().get("x-parapet-error").unwrap(),
+        "invalid_upstream_stream"
+    );
+    drop(response);
+    let output = parapet.stop();
+    upstream.abort();
+    let lines: Vec<Value> = output
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(|v: &Value| v["schema"] == "parapet-stream-refusal/v0")
+        .collect();
+    assert_eq!(
+        lines,
+        [json!({
+            "schema": "parapet-stream-refusal/v0", "reason": "decode",
+            "state": null, "limit": null,
+            "decode": {"event": "unknown", "place": "event", "fault": "missing_field"},
+            "frame": 1, "dropped": 0
+        })]
+    );
+    assert!(!output.contains(SECRET));
 }

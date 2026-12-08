@@ -22,8 +22,11 @@ use super::{HttpBody, HttpRequest, HttpSender};
 use crate::config::{Config, ResponsesStreamConfig};
 use crate::constraint::ConstraintEvaluator;
 use crate::layers::l5a::OutputScanner;
+use super::stream_refusal::{NoopRefusalSink, RefusalSink};
+use crate::provider::responses_refusal::StreamRefusal;
 use crate::provider::responses_sse::{SseCollectError, SseCollector};
 use axum::http::StatusCode;
+use super::upstream_error::{UpstreamErrorSummary, MAX_ERROR_BODY_BYTES};
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use futures_util::stream::{BoxStream, StreamExt};
@@ -42,6 +45,8 @@ pub(super) struct UpstreamFault;
 /// An established upstream response: status plus body chunks.
 pub(super) struct UpstreamResponse {
     pub(super) status: StatusCode,
+    /// Upstream `Retry-After`, used only on error statuses after validation.
+    pub(super) retry_after: Option<axum::http::HeaderValue>,
     pub(super) body: BoxStream<'static, Result<Bytes, UpstreamFault>>,
 }
 
@@ -70,18 +75,39 @@ pub(super) trait ResponsesStreamUpstream: Send {
 pub(super) struct HttpSenderUpstream {
     http: Arc<dyn HttpSender>,
     request: HttpRequest,
+    /// Set when the request is actually sent (signal log `forwarded`).
+    opened: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl HttpSenderUpstream {
     pub(super) fn new(http: Arc<dyn HttpSender>, request: HttpRequest) -> Self {
-        Self { http, request }
+        Self {
+            http,
+            request,
+            opened: None,
+        }
+    }
+
+    pub(super) fn with_open_flag(
+        mut self,
+        flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Self {
+        self.opened = flag;
+        self
     }
 }
 
 impl ResponsesStreamUpstream for HttpSenderUpstream {
     fn open(self) -> BoxFuture<'static, Result<UpstreamResponse, UpstreamFault>> {
-        let Self { http, request } = self;
+        let Self {
+            http,
+            request,
+            opened,
+        } = self;
         Box::pin(async move {
+            if let Some(flag) = opened {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             let response = http.send(request).await.map_err(|_| UpstreamFault)?;
             let body = match response.body {
                 HttpBody::Full(bytes) => {
@@ -93,6 +119,10 @@ impl ResponsesStreamUpstream for HttpSenderUpstream {
             };
             Ok(UpstreamResponse {
                 status: response.status,
+                retry_after: response
+                    .headers
+                    .get(axum::http::header::RETRY_AFTER)
+                    .cloned(),
                 body,
             })
         })
@@ -109,7 +139,7 @@ pub(super) struct StreamPolicy<'a> {
 
 /// Content-free result of one stream execution.
 ///
-/// Only `Release` carries bytes: the canonical SSE stream, unchanged. `Debug`
+/// Only `Release` carries bytes: the collector's canonical SSE stream. `Debug`
 /// shows its byte count only.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum ResponsesStreamOutcome {
@@ -123,8 +153,9 @@ pub(super) enum ResponsesStreamOutcome {
     WallClockTimeout,
     /// No upstream chunk arrived within the idle bound.
     IdleTimeout,
-    /// Upstream answered with a status other than `200 OK`.
-    UpstreamStatus,
+    /// Upstream answered with a status other than `200 OK`: an ordinary
+    /// upstream error, summarized with bounded labels only.
+    UpstreamStatus(UpstreamErrorSummary),
     /// Upstream could not be reached or its body failed mid-stream.
     UpstreamUnavailable,
     /// The stream ended before a terminal event or inside a frame.
@@ -151,7 +182,7 @@ impl fmt::Debug for ResponsesStreamOutcome {
             Self::ConcurrencyLimit => "ConcurrencyLimit",
             Self::WallClockTimeout => "WallClockTimeout",
             Self::IdleTimeout => "IdleTimeout",
-            Self::UpstreamStatus => "UpstreamStatus",
+            Self::UpstreamStatus(_) => "UpstreamStatus",
             Self::UpstreamUnavailable => "UpstreamUnavailable",
             Self::Truncated => "Truncated",
             Self::UpstreamFailed => "UpstreamFailed",
@@ -192,6 +223,7 @@ impl From<ResponsesStreamDecision> for ResponsesStreamOutcome {
 pub(super) struct ResponsesStreamExecutor {
     config: ResponsesStreamConfig,
     slots: Arc<Semaphore>,
+    refusals: Arc<dyn RefusalSink>,
 }
 
 impl ResponsesStreamExecutor {
@@ -199,8 +231,15 @@ impl ResponsesStreamExecutor {
         Self {
             config,
             slots: Arc::new(Semaphore::new(config.concurrent_streams())),
+            refusals: Arc::new(NoopRefusalSink),
         }
     }
+
+    /// Replace the sink told why a stream was refused as invalid.
+    pub(super) fn set_refusal_sink(&mut self, sink: Arc<dyn RefusalSink>) {
+        self.refusals = sink;
+    }
+
 
     /// Free stream slots, for tests that prove the cap is shared and released.
     #[cfg(test)]
@@ -244,7 +283,9 @@ impl ResponsesStreamExecutor {
         let Ok(_permit) = Arc::clone(&self.slots).try_acquire_owned() else {
             return ResponsesStreamOutcome::ConcurrencyLimit;
         };
-        let outcome = match timeout_at(deadline, self.run(upstream, policy)).await {
+        let mut refusal = None;
+        let run = self.run(upstream, policy, &mut refusal);
+        let outcome = match timeout_at(deadline, run).await {
             Ok(outcome) => outcome,
             Err(_) => return ResponsesStreamOutcome::WallClockTimeout,
         };
@@ -253,6 +294,10 @@ impl ResponsesStreamExecutor {
         if Instant::now() >= deadline {
             return ResponsesStreamOutcome::WallClockTimeout;
         }
+        // Record only what the client is really told.
+        if let (ResponsesStreamOutcome::InvalidStream, Some(refusal)) = (&outcome, refusal) {
+            self.refusals.record(refusal);
+        }
         outcome
     }
 
@@ -260,12 +305,17 @@ impl ResponsesStreamExecutor {
         &self,
         upstream: U,
         policy: StreamPolicy<'_>,
+        refusal: &mut Option<StreamRefusal>,
     ) -> ResponsesStreamOutcome {
         let Ok(response) = upstream.open().await else {
             return ResponsesStreamOutcome::UpstreamUnavailable;
         };
         if response.status != StatusCode::OK {
-            return ResponsesStreamOutcome::UpstreamStatus;
+            let error_body = read_error_body(response.body, self.config.upstream_idle()).await;
+            return ResponsesStreamOutcome::UpstreamStatus(
+                UpstreamErrorSummary::from_parts(response.status, &error_body)
+                    .with_retry_after(response.retry_after.as_ref()),
+            );
         }
         let mut body = response.body;
         let mut collector = self.config.sse_collector();
@@ -276,19 +326,47 @@ impl ResponsesStreamExecutor {
                 Ok(Some(Err(UpstreamFault))) => return ResponsesStreamOutcome::UpstreamUnavailable,
                 Ok(Some(Ok(chunk))) => {
                     if let Err(err) = collector.push(&chunk) {
+                        *refusal = Some(collector.refusal(err));
                         return err.into();
                     }
                 }
             }
         }
         drop(body);
+        // `finish` consumes the collector; it runs no decode of its own.
+        let at_end = collector.refusal(SseCollectError::NoTerminal);
         let collected = match collector.finish() {
             Ok(collected) => collected,
-            Err(err) => return err.into(),
+            Err(reason) => {
+                *refusal = Some(StreamRefusal { reason, ..at_end });
+                return reason.into();
+            }
         };
         enforce_streaming_responses(collected, policy.config, policy.evaluator, policy.scanner)
             .into()
     }
+}
+
+/// Read at most `MAX_ERROR_BODY_BYTES + 1` bytes of an upstream error body
+/// under one overall `idle` bound (the caller's wall clock also applies).
+/// Timeout, fault or overflow yields whatever was read; an overflowing body
+/// fails label parsing, so no labels are reported.
+async fn read_error_body(
+    mut body: BoxStream<'static, Result<Bytes, UpstreamFault>>,
+    idle: std::time::Duration,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = timeout(idle, async {
+        while let Some(Ok(chunk)) = body.next().await {
+            let room = MAX_ERROR_BODY_BYTES + 1 - out.len();
+            out.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            if out.len() > MAX_ERROR_BODY_BYTES {
+                break;
+            }
+        }
+    })
+    .await;
+    out
 }
 
 #[cfg(test)]
@@ -367,6 +445,7 @@ mod tests {
                 },
                 environment: "test".to_string(),
                 responses_stream: ResponsesStreamConfig::default(),
+                signal_log: None,
             },
             contract_hash: "sha256:test".to_string(),
         }
@@ -585,6 +664,8 @@ mod tests {
         Chunk(Bytes),
         Fault,
         Delay(Duration),
+        /// Hold the thread, like synchronous work that cannot be preempted.
+        Block(Duration),
         Pending,
     }
 
@@ -593,6 +674,7 @@ mod tests {
     struct Scripted {
         opens: Arc<AtomicUsize>,
         status: StatusCode,
+        retry_after: Option<axum::http::HeaderValue>,
         open_delay: Option<Duration>,
         open_fault: bool,
         steps: Vec<Step>,
@@ -604,6 +686,7 @@ mod tests {
             Self {
                 opens: Arc::new(AtomicUsize::new(0)),
                 status: StatusCode::OK,
+                retry_after: None,
                 open_delay: None,
                 open_fault: false,
                 steps,
@@ -640,6 +723,7 @@ mod tests {
                                 Step::Chunk(bytes) => return Some((Ok(bytes), (steps, probe))),
                                 Step::Fault => return Some((Err(UpstreamFault), (steps, probe))),
                                 Step::Delay(d) => tokio::time::sleep(d).await,
+                                Step::Block(d) => std::thread::sleep(d),
                                 Step::Pending => std::future::pending::<()>().await,
                             }
                         }
@@ -647,6 +731,7 @@ mod tests {
                 );
                 Ok(UpstreamResponse {
                     status: self.status,
+                    retry_after: self.retry_after.clone(),
                     body: body.boxed(),
                 })
             })
@@ -829,7 +914,13 @@ mod tests {
         mid_fault.steps.push(Step::Fault);
 
         let cases = [
-            (rejected, ResponsesStreamOutcome::UpstreamStatus),
+            (
+                rejected,
+                ResponsesStreamOutcome::UpstreamStatus(UpstreamErrorSummary::from_parts(
+                    StatusCode::UNAUTHORIZED,
+                    b"",
+                )),
+            ),
             (unreachable, ResponsesStreamOutcome::UpstreamUnavailable),
             (mid_fault, ResponsesStreamOutcome::UpstreamUnavailable),
             // EOF inside a frame and EOF after whole frames without a terminal.
@@ -1103,6 +1194,112 @@ mod tests {
     /// Every refusal prints a fixed name only. The match is exhaustive, so a
     /// new outcome cannot be added without listing it here (and in R4b2's
     /// status mapping).
+    #[tokio::test(start_paused = true)]
+    async fn upstream_error_status_reports_bounded_labels_and_retry_after() {
+        let error = format!(
+            r#"{{"error":{{"type":"requests","code":"rate_limit_exceeded","message":"{MARKER}","param":"{MARKER}"}}}}"#
+        );
+        let mut limited = Scripted::chunks(&error, 7);
+        limited.status = StatusCode::TOO_MANY_REQUESTS;
+        limited.retry_after = Some(axum::http::HeaderValue::from_static("12"));
+        let (outcome, opens) = run_default(limited).await;
+        assert_eq!(opens, 1);
+        let ResponsesStreamOutcome::UpstreamStatus(summary) = outcome else {
+            panic!("expected UpstreamStatus, got {outcome:?}");
+        };
+        assert_eq!(summary.upstream_status, 429);
+        assert_eq!(summary.code.unwrap().as_str(), "rate_limit_exceeded");
+        assert_eq!(summary.error_type.unwrap().as_str(), "requests");
+        assert_eq!(summary.retry_after, Some(12));
+        assert_refused(&outcome, outcome.clone());
+
+        // Over 16 KiB: status still truthful, labels dropped.
+        let mut big = r#"{"error":{"code":"late","pad":""#.to_string();
+        big.push_str(&"x".repeat(MAX_ERROR_BODY_BYTES));
+        big.push_str(r#""}}"#);
+        let mut oversized = Scripted::chunks(&big, 4096);
+        oversized.status = StatusCode::BAD_REQUEST;
+        let (outcome, _) = run_default(oversized).await;
+        assert_eq!(
+            outcome,
+            ResponsesStreamOutcome::UpstreamStatus(UpstreamErrorSummary::from_parts(
+                StatusCode::BAD_REQUEST,
+                b""
+            ))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upstream_error_body_read_is_bounded_by_one_idle_window() {
+        let config = bound_config(
+            false,
+            false,
+            &[("wall_clock_ms", 299_000), ("upstream_idle_ms", 1_000)],
+        );
+        let executor = executor_for(&config);
+        // Each chunk arrives inside the idle bound, but the whole drip does not.
+        let mut steps = Vec::new();
+        for byte in br#"{"error":{"code":"slow_code"}}"# {
+            steps.push(Step::Delay(Duration::from_millis(400)));
+            steps.push(Step::Chunk(Bytes::copy_from_slice(&[*byte])));
+        }
+        let mut drip = Scripted::new(steps);
+        drip.status = StatusCode::SERVICE_UNAVAILABLE;
+        let start = Instant::now();
+        let (outcome, _) = run_with(
+            &executor,
+            drip,
+            &config,
+            &DslConstraintEvaluator::new(),
+            &L5aScanner,
+        )
+        .await;
+        assert!(start.elapsed() <= Duration::from_millis(1_001));
+        let ResponsesStreamOutcome::UpstreamStatus(summary) = outcome else {
+            panic!("expected UpstreamStatus, got {outcome:?}");
+        };
+        assert_eq!(summary.upstream_status, 503);
+        assert!(summary.code.is_none(), "partial body yields no label");
+
+        // A silent error body cannot hold the request past the idle bound.
+        let mut silent = Scripted::new(vec![Step::Pending]);
+        silent.status = StatusCode::UNAUTHORIZED;
+        let start = Instant::now();
+        let (outcome, _) = run_with(
+            &executor,
+            silent,
+            &config,
+            &DslConstraintEvaluator::new(),
+            &L5aScanner,
+        )
+        .await;
+        assert!(start.elapsed() <= Duration::from_millis(1_001));
+        assert!(matches!(outcome, ResponsesStreamOutcome::UpstreamStatus(s) if s.upstream_status == 401));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upstream_error_body_read_respects_a_shorter_wall_clock() {
+        let config = bound_config(
+            false,
+            false,
+            &[("wall_clock_ms", 1_000), ("upstream_idle_ms", 120_000)],
+        );
+        let executor = executor_for(&config);
+        let mut silent = Scripted::new(vec![Step::Pending]);
+        silent.status = StatusCode::TOO_MANY_REQUESTS;
+        let start = Instant::now();
+        let (outcome, _) = run_with(
+            &executor,
+            silent,
+            &config,
+            &DslConstraintEvaluator::new(),
+            &L5aScanner,
+        )
+        .await;
+        assert!(start.elapsed() <= Duration::from_millis(1_001));
+        assert_eq!(outcome, ResponsesStreamOutcome::WallClockTimeout);
+    }
+
     #[test]
     fn every_refusal_debug_is_a_fixed_name() {
         use ResponsesStreamOutcome as O;
@@ -1111,7 +1308,16 @@ mod tests {
             (O::ConcurrencyLimit, "ConcurrencyLimit"),
             (O::WallClockTimeout, "WallClockTimeout"),
             (O::IdleTimeout, "IdleTimeout"),
-            (O::UpstreamStatus, "UpstreamStatus"),
+            (
+                O::UpstreamStatus(
+                    UpstreamErrorSummary::from_parts(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        br#"{"error":{"code":"rate_limit_exceeded"}}"#,
+                    )
+                    .with_retry_after(Some(&axum::http::HeaderValue::from_static("7"))),
+                ),
+                "UpstreamStatus",
+            ),
             (O::UpstreamUnavailable, "UpstreamUnavailable"),
             (O::Truncated, "Truncated"),
             (O::UpstreamFailed, "UpstreamFailed"),
@@ -1128,7 +1334,7 @@ mod tests {
                 | O::ConcurrencyLimit
                 | O::WallClockTimeout
                 | O::IdleTimeout
-                | O::UpstreamStatus
+                | O::UpstreamStatus(_)
                 | O::UpstreamUnavailable
                 | O::Truncated
                 | O::UpstreamFailed
@@ -1280,6 +1486,41 @@ mod tests {
         assert!(scanner.calls.load(Ordering::SeqCst) > 0, "policy ran");
         assert_refused(&outcome, ResponsesStreamOutcome::WallClockTimeout);
         assert_eq!(executor.slots.available_permits(), 4);
+    }
+
+    /// Real time: an invalid stream that finishes past the deadline is a
+    /// timeout to the client, so no invalid-stream reason may be recorded.
+    #[tokio::test]
+    async fn invalid_stream_past_the_deadline_records_no_refusal() {
+        #[derive(Default)]
+        struct Count(AtomicUsize);
+        impl RefusalSink for Count {
+            fn record(&self, _: StreamRefusal) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let config = bound_config(false, true, &[("wall_clock_ms", 300)]);
+        for (block, expected, records) in [
+            (0, ResponsesStreamOutcome::InvalidStream, 1),
+            (330, ResponsesStreamOutcome::WallClockTimeout, 0),
+        ] {
+            let sink = Arc::new(Count::default());
+            let mut executor = executor_for(&config);
+            executor.set_refusal_sink(sink.clone());
+            let upstream = Scripted::new(vec![
+                Step::Block(Duration::from_millis(block)),
+                Step::Chunk(Bytes::from_static(b"data: not json\n\n")),
+            ]);
+            let outcome = executor
+                .execute(
+                    Instant::now(),
+                    upstream,
+                    policy(&config, &DslConstraintEvaluator::new(), &L5aScanner),
+                )
+                .await;
+            assert_refused(&outcome, expected);
+            assert_eq!(sink.0.load(Ordering::SeqCst), records, "block {block}");
+        }
     }
 
     // -- idle -----------------------------------------------------------------
@@ -1881,7 +2122,14 @@ mod tests {
         );
         // One live call site, however rustfmt wraps it.
         let squashed: String = production.split_whitespace().collect();
-        assert_eq!(squashed.matches("self.stream_executor").count(), 1);
+        // Besides the call site, only the sink setter may touch the executor.
+        assert_eq!(squashed.matches("self.stream_executor").count(), 2);
+        assert_eq!(
+            squashed
+                .matches("self.stream_executor.set_refusal_sink(")
+                .count(),
+            1
+        );
         assert_eq!(squashed.matches("self.stream_executor.execute(").count(), 1);
         assert_eq!(production.matches("HttpSenderUpstream::new(").count(), 1);
         let text = std::fs::read_to_string(&this).unwrap();

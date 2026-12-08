@@ -507,6 +507,7 @@ fn deps(config: Arc<Config>, body: Bytes, content_type: &'static str) -> EngineD
         signal_extractor: Arc::new(DefaultSignalExtractor),
         verdict_combiner: Arc::new(DefaultVerdictCombiner),
         emit_l1_signals: false,
+        l1_passage_gate: None,
     }
 }
 

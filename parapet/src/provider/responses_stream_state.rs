@@ -118,7 +118,7 @@ pub struct StreamLimits {
     pub max_parts: usize,
     /// Bytes of text deltas, summed over all parts.
     pub max_text_bytes: usize,
-    /// Bytes of function-call argument deltas, summed over all items.
+    /// Bytes of function argument and custom input deltas, summed over all items.
     pub max_argument_bytes: usize,
     /// Bytes of stored snapshot strings: response id, item ids and item
     /// snapshot texts/arguments, part added/done texts, argument done strings
@@ -205,6 +205,10 @@ pub enum StreamStateError {
     ItemsOpen,
     #[error("stream: terminal response output does not match streamed items")]
     SnapshotIdentityMismatch,
+    #[error("stream: response.metadata was already accepted")]
+    MetadataRepeated,
+    #[error("stream: message phase changed between events")]
+    MessagePhaseMismatch,
     #[error("stream: output_item.added text is not empty")]
     ItemAddedTextNotEmpty,
     #[error("stream: part added text is not empty")]
@@ -357,6 +361,7 @@ impl AssembledArguments {
 pub struct AssembledStream {
     response: DecodedResponse,
     items: Vec<AssembledItem>,
+    labels: Vec<String>,
 }
 
 impl AssembledStream {
@@ -367,6 +372,11 @@ impl AssembledStream {
 
     pub fn items(&self) -> &[AssembledItem] {
         &self.items
+    }
+
+    /// Open-valued labels and map keys in wire order.
+    pub fn labels(&self) -> &[String] {
+        &self.labels
     }
 }
 
@@ -482,6 +492,8 @@ pub struct ResponsesStreamAssembler<P: JsonParser = StrictJsonParser> {
     items: Vec<ItemState>,
     by_id: HashMap<String, usize>,
     usage: Usage,
+    labels: Vec<String>,
+    metadata_seen: bool,
 }
 
 impl ResponsesStreamAssembler {
@@ -506,6 +518,8 @@ impl<P: JsonParser> ResponsesStreamAssembler<P> {
             items: Vec::new(),
             by_id: HashMap::new(),
             usage: Usage::default(),
+            labels: Vec::new(),
+            metadata_seen: false,
         }
     }
 }
@@ -572,10 +586,12 @@ impl<P: JsonParser> StreamAssembler for ResponsesStreamAssembler<P> {
             TerminalKind::Completed(response) => Terminal::Completed(AssembledStream {
                 response,
                 items: assemble(self.items),
+                labels: self.labels,
             }),
             TerminalKind::Incomplete(response) => Terminal::Incomplete(AssembledStream {
                 response,
                 items: assemble(self.items),
+                labels: self.labels,
             }),
             TerminalKind::Failed => Terminal::Failed,
             TerminalKind::Errored => Terminal::Errored,
@@ -611,6 +627,7 @@ impl<P: JsonParser> ResponsesStreamAssembler<P> {
                 let id = nonempty_response_id(&response)?;
                 self.snapshot(id.len())?;
                 self.response_id = Some(id.to_string());
+                self.keep_labels(response.labels())?;
                 self.stage = Stage::Created;
                 return Ok(Progress::Open);
             }
@@ -626,21 +643,33 @@ impl<P: JsonParser> ResponsesStreamAssembler<P> {
                     return Err(StreamStateError::LifecycleOrder);
                 }
                 self.check_response_id(&response)?;
+                self.keep_labels(response.labels())?;
                 self.stage = Stage::InProgress;
             }
             ResponseCompleted { response } => {
                 self.check_terminal_snapshot(&response)?;
+                self.keep_labels(response.labels())?;
                 self.stage = Stage::Terminal(TerminalKind::Completed(response));
                 return Ok(Progress::Terminal);
             }
             ResponseIncomplete { response } => {
                 self.check_terminal_snapshot(&response)?;
+                self.keep_labels(response.labels())?;
                 self.stage = Stage::Terminal(TerminalKind::Incomplete(response));
                 return Ok(Progress::Terminal);
             }
             ResponseFailed => {
                 self.stage = Stage::Terminal(TerminalKind::Failed);
                 return Ok(Progress::Terminal);
+            }
+            ResponseMetadata { response_id } => {
+                if self.metadata_seen {
+                    return Err(StreamStateError::MetadataRepeated);
+                }
+                if self.response_id.as_deref() != Some(response_id.as_str()) {
+                    return Err(StreamStateError::ResponseIdMismatch);
+                }
+                self.metadata_seen = true;
             }
             OutputItem {
                 phase: Phase::Added,
@@ -712,7 +741,8 @@ impl<P: JsonParser> ResponsesStreamAssembler<P> {
                 output_index,
                 delta,
             } => {
-                let index = self.arguments_target(&item_id, output_index)?;
+                let index =
+                    self.arguments_target(&item_id, output_index, OutputItemKind::FunctionCall)?;
                 bump(
                     &mut self.usage.argument_bytes,
                     delta.len(),
@@ -729,7 +759,8 @@ impl<P: JsonParser> ResponsesStreamAssembler<P> {
                 name,
                 arguments,
             } => {
-                let index = self.arguments_target(&item_id, output_index)?;
+                let index =
+                    self.arguments_target(&item_id, output_index, OutputItemKind::FunctionCall)?;
                 self.snapshot(arguments.len() + name.as_ref().map_or(0, String::len))?;
                 if arguments != arguments_of(&self.items[index]).deltas {
                     return Err(StreamStateError::ArgumentsDoneMismatch);
@@ -750,6 +781,36 @@ impl<P: JsonParser> ResponsesStreamAssembler<P> {
                 state.done = Some(arguments);
                 state.done_name = name;
             }
+            CustomToolCallInputDelta {
+                item_id,
+                output_index,
+                delta,
+            } => {
+                let index =
+                    self.arguments_target(&item_id, output_index, OutputItemKind::CustomToolCall)?;
+                bump(
+                    &mut self.usage.argument_bytes,
+                    delta.len(),
+                    self.limits.max_argument_bytes,
+                    StreamLimit::ArgumentBytes,
+                )?;
+                arguments_mut(&mut self.items[index])
+                    .deltas
+                    .push_str(&delta);
+            }
+            CustomToolCallInputDone {
+                item_id,
+                output_index,
+                input,
+            } => {
+                let index =
+                    self.arguments_target(&item_id, output_index, OutputItemKind::CustomToolCall)?;
+                self.snapshot(input.len())?;
+                if input != arguments_of(&self.items[index]).deltas {
+                    return Err(StreamStateError::ArgumentsDoneMismatch);
+                }
+                arguments_mut(&mut self.items[index]).done = Some(input);
+            }
             Error | ResponseCreated { .. } => unreachable!("handled above"),
         }
         Ok(Progress::Open)
@@ -763,6 +824,13 @@ impl<P: JsonParser> ResponsesStreamAssembler<P> {
             return Err(StreamStateError::SequenceOutOfOrder);
         }
         self.next_sequence = expected.checked_add(1);
+        Ok(())
+    }
+
+    /// Retain labels for output policy, counted against the snapshot bound.
+    fn keep_labels(&mut self, labels: &[String]) -> Result<(), StreamStateError> {
+        self.snapshot(labels.iter().map(String::len).sum())?;
+        self.labels.extend_from_slice(labels);
         Ok(())
     }
 
@@ -808,11 +876,14 @@ impl<P: JsonParser> ResponsesStreamAssembler<P> {
                 return Err(StreamStateError::SnapshotTextMismatch);
             }
             if let Some(call) = &done.tool_call {
-                let raw = done.arguments.as_deref().expect("function-call item");
+                let raw = done.arguments.as_deref().expect("tool-call item");
                 let expected = (call.id.as_str(), call.name.as_str(), raw);
-                if response.raw_function_call(index) != Some(expected) {
+                if response.raw_tool_call(index) != Some(expected) {
                     return Err(StreamStateError::SnapshotFunctionCallMismatch);
                 }
+            }
+            if done.message_phase != response.message_phase(index) {
+                return Err(StreamStateError::MessagePhaseMismatch);
             }
             // Presence only (E-4b); values may rotate (E-4e).
             if done.has_encrypted_content != response.encrypted_continuation(index).is_some() {
@@ -847,7 +918,11 @@ impl<P: JsonParser> ResponsesStreamAssembler<P> {
         }
         // The id is stored twice: in the snapshot and as the lookup key.
         self.snapshot(item_bytes(&item) + item.id.len())?;
-        let arguments = (item.kind == OutputItemKind::FunctionCall).then(ArgumentsState::default);
+        let arguments = matches!(
+            item.kind,
+            OutputItemKind::FunctionCall | OutputItemKind::CustomToolCall
+        )
+        .then(ArgumentsState::default);
         self.by_id.insert(item.id.clone(), output_index);
         self.items.push(ItemState {
             added: item,
@@ -864,6 +939,9 @@ impl<P: JsonParser> ResponsesStreamAssembler<P> {
         let state = &self.items[index];
         if state.added.kind != item.kind {
             return Err(StreamStateError::ItemKindMismatch);
+        }
+        if state.added.message_phase != item.message_phase {
+            return Err(StreamStateError::MessagePhaseMismatch);
         }
         if !state.children_closed() {
             return Err(StreamStateError::ChildrenOpen);
@@ -1026,8 +1104,12 @@ impl<P: JsonParser> ResponsesStreamAssembler<P> {
         &self,
         item_id: &str,
         output_index: usize,
+        expected_kind: OutputItemKind,
     ) -> Result<usize, StreamStateError> {
         let index = self.open_item(item_id, output_index)?;
+        if self.items[index].added.kind != expected_kind {
+            return Err(StreamStateError::ItemKindMismatch);
+        }
         match &self.items[index].arguments {
             None => Err(StreamStateError::ItemKindMismatch),
             Some(a) if a.done.is_some() => Err(StreamStateError::AfterDone),
@@ -1333,6 +1415,80 @@ mod tests {
     }
 
     // -- valid streams ------------------------------------------------------
+
+    fn custom_call_stream(raw: &str) -> Vec<Value> {
+        let call = |input: &str| {
+            json!({"type": "custom_tool_call", "id": "ctc_1", "status": "completed",
+            "call_id": "call_custom", "name": "read_source", "input": input})
+        };
+        let split = raw.char_indices().nth(2).map_or(raw.len(), |(i, _)| i);
+        vec![
+            created(),
+            item("added", 0, call("")),
+            json!({"type": "response.custom_tool_call_input.delta", "item_id": "ctc_1", "output_index": 0, "delta": &raw[..split]}),
+            json!({"type": "response.custom_tool_call_input.delta", "item_id": "ctc_1", "output_index": 0, "delta": &raw[split..]}),
+            json!({"type": "response.custom_tool_call_input.done", "item_id": "ctc_1", "output_index": 0, "input": raw}),
+            item("done", 0, call(raw)),
+            completed(vec![call(raw)]),
+        ]
+    }
+
+    #[test]
+    fn custom_lifecycle_stream_preserves_freeform_raw_input_and_inclusive_byte_limit() {
+        let raw = "π source {not JSON}\n\"quotes\"\\slash";
+        let Terminal::Completed(stream) = finish_ok(custom_call_stream(raw)) else {
+            panic!("completed")
+        };
+        assert_eq!(
+            stream.response().tool_calls()[0].arguments,
+            json!({"input": raw})
+        );
+        assert_eq!(
+            stream.response().raw_tool_call(0),
+            Some(("call_custom", "read_source", raw))
+        );
+        let limits = StreamLimits {
+            max_argument_bytes: raw.len(),
+            ..StreamLimits::default()
+        };
+        let (assembler, result) = run_with(limits, custom_call_stream(raw));
+        assert_eq!(result, Ok(Progress::Terminal));
+        assert!(assembler.finish().is_ok());
+        let limits = StreamLimits {
+            max_argument_bytes: raw.len() - 1,
+            ..limits
+        };
+        assert_eq!(
+            run_with(limits, custom_call_stream(raw)).1,
+            Err(E::LimitExceeded(StreamLimit::ArgumentBytes))
+        );
+    }
+
+    #[test]
+    fn custom_lifecycle_stream_rejects_kind_confusion_and_raw_snapshot_changes() {
+        let baseline = custom_call_stream("raw input");
+        let mut events = baseline.clone();
+        events[2]["type"] = json!("response.function_call_arguments.delta");
+        expect_err(events, E::ItemKindMismatch);
+        let mut events = baseline.clone();
+        events[1]["item"] = fc("ctc_1", "");
+        expect_err(events, E::ItemKindMismatch);
+        let mut events = baseline.clone();
+        events[4]["input"] = json!("changed");
+        expect_err(events, E::ArgumentsDoneMismatch);
+        let mut events = baseline.clone();
+        events[5]["item"]["input"] = json!("changed");
+        expect_err(events, E::ItemDoneArgumentsMismatch);
+        let mut events = baseline.clone();
+        events[6]["response"]["output"][0]["input"] = json!("changed");
+        expect_err(events, E::SnapshotFunctionCallMismatch);
+        let mut events = baseline.clone();
+        events.remove(4);
+        expect_err(events, E::ChildrenOpen);
+        let mut events = baseline;
+        events[1]["item"]["input"] = json!("unexpected prefix");
+        expect_err(events, E::ItemAddedArgumentsNotEmpty);
+    }
 
     fn message_stream() -> Vec<Value> {
         message_stream_of(&["He", "llo"])
@@ -2377,7 +2533,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            stream.response().raw_function_call(2),
+            stream.response().raw_tool_call(2),
             Some(("call_fc_1", "get", ARGS))
         );
     }

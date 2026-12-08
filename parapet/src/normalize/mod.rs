@@ -721,7 +721,8 @@ pub fn remap_trust_spans_pre_html(
 // ---------------------------------------------------------------------------
 
 /// Identifies which L0 detector scan view produced a finding or signal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum L0ScanView {
     /// Pre-HTML-strip L0 view: NFKC, invisible removal, mixed-script confusable
     /// replacement, trust-span remapping, and role-marker neutralization,

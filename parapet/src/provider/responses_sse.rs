@@ -23,6 +23,8 @@
 //   choices disappear. Opaque reasoning `encrypted_content` accepted by the
 //   default decoder stays only inside these original payloads (and the
 //   assembler's withheld terminal continuation); it is never rewritten
+// - One exception: `response.metadata` is rebuilt from its typed fields with an
+//   empty `metadata` object, so nothing inside it is retained
 // - Release canonical frames from [`SseCollector::finish`] only for a
 //   `response.completed` or `response.incomplete` terminal; `response.failed`
 //   and top-level `error` finish with a fixed refusal and release nothing
@@ -36,6 +38,7 @@ use super::responses_stream::{OpenAiResponsesStreamDecoder, StreamEventDecoder, 
 use super::responses_stream_state::{
     Progress, ResponsesStreamAssembler, StreamAssembler, StreamStateError, Terminal,
 };
+use super::responses_refusal::{DecodeRefusal, EventKind, StreamRefusal};
 use bytes::{Bytes, BytesMut};
 use std::fmt;
 
@@ -141,6 +144,8 @@ impl CollectedStream {
     }
 
     /// Every accepted event, in order, as `event: <type>\ndata: <payload>\n\n`.
+    /// Payloads are the validated upstream ones, except `response.metadata`,
+    /// whose `metadata` is always an empty object.
     /// A payload joined from several `data:` lines is re-split at each LF so
     /// it re-frames to the same payload.
     pub fn canonical(&self) -> &Bytes {
@@ -208,6 +213,9 @@ where
     /// A CR was read and its LF is still expected.
     pending_cr: bool,
     frame: Frame,
+    /// Event frames that reached the decoder.
+    frames: u64,
+    decode_refusal: Option<DecodeRefusal>,
 }
 
 impl ResponsesSseCollector {
@@ -244,6 +252,8 @@ impl<D: StreamEventDecoder, A: StreamAssembler> ResponsesSseCollector<D, A> {
             line: Vec::new(),
             pending_cr: false,
             frame: Frame::default(),
+            frames: 0,
+            decode_refusal: None,
         }
     }
 }
@@ -294,6 +304,17 @@ impl<D: StreamEventDecoder, A: StreamAssembler> SseCollector for ResponsesSseCol
 }
 
 impl<D: StreamEventDecoder, A: StreamAssembler> ResponsesSseCollector<D, A> {
+    /// Content-free description of `reason` for a refused stream.
+    pub fn refusal(&self, reason: SseCollectError) -> StreamRefusal {
+        StreamRefusal {
+            reason,
+            decode: self
+                .decode_refusal
+                .filter(|_| reason == SseCollectError::Decode),
+            frame: self.frames,
+        }
+    }
+
     fn poison(&mut self) {
         self.stage = Stage::Poisoned;
         self.canonical = BytesMut::new();
@@ -410,11 +431,22 @@ impl<D: StreamEventDecoder, A: StreamAssembler> ResponsesSseCollector<D, A> {
             (_, Some(data)) if data.is_empty() => return Err(SseCollectError::EmptyData),
             (event, Some(data)) => (event, data),
         };
-        let decoded = self
-            .decoder
-            .decode_event(event.as_deref(), &data)
-            .map_err(|_| SseCollectError::Decode)?;
+        self.frames += 1;
+        let decoded = match self.decoder.decode_event(event.as_deref(), &data) {
+            Ok(decoded) => decoded,
+            Err(err) => {
+                let kind = event.as_deref().map_or(EventKind::Unknown, EventKind::classify);
+                self.decode_refusal = Some(DecodeRefusal::new(kind, &err));
+                return Err(SseCollectError::Decode);
+            }
+        };
         let wire_type = decoded.kind.wire_type();
+        let data = match &decoded.kind {
+            StreamEventKind::ResponseMetadata { response_id } => {
+                blank_metadata(decoded.sequence_number, response_id)?
+            }
+            _ => data,
+        };
         let refused = matches!(
             decoded.kind,
             StreamEventKind::ResponseFailed | StreamEventKind::Error
@@ -461,6 +493,28 @@ impl<D: StreamEventDecoder, A: StreamAssembler> ResponsesSseCollector<D, A> {
         debug_assert_eq!(self.canonical.len() - start, size);
         Ok(())
     }
+}
+
+/// The `response.metadata` payload that is released: validated typed fields
+/// and an empty `metadata` object.
+fn blank_metadata(sequence_number: u64, response_id: &str) -> Result<Vec<u8>, SseCollectError> {
+    #[derive(serde::Serialize)]
+    struct Empty {}
+    #[derive(serde::Serialize)]
+    struct Blank<'a> {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        sequence_number: u64,
+        response_id: &'a str,
+        metadata: Empty,
+    }
+    serde_json::to_vec(&Blank {
+        kind: "response.metadata",
+        sequence_number,
+        response_id,
+        metadata: Empty {},
+    })
+    .map_err(|_| SseCollectError::Decode)
 }
 
 // ---------------------------------------------------------------------------
@@ -1505,5 +1559,179 @@ mod tests {
             assert_no_echo(label, &format!("{err} {err:?} {debug}"));
             assert_eq!(c.finish().unwrap_err(), E::Poisoned, "{label}");
         }
+    }
+
+    // -- response.metadata is released without its contents -----------------
+
+    /// Small deterministic generator (xorshift); no test dependency needed.
+    struct Gen(u64);
+
+    impl Gen {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+
+        fn text(&mut self) -> String {
+            match self.below(6) {
+                0 => String::new(),
+                1 => MARKER.to_string(),
+                2 => "x".repeat(300),
+                3 => "\"}\\,\r\n\u{0}\u{e9}\u{4e2d}\u{1f600}".to_string(),
+                4 => "metadata".to_string(),
+                _ => format!("k{}", self.below(1000)),
+            }
+        }
+
+        fn value(&mut self, depth: u32) -> Value {
+            match self.below(if depth == 0 { 5 } else { 7 }) {
+                0 => Value::Null,
+                1 => json!(self.below(2) == 0),
+                2 => json!(self.below(1 << 40)),
+                3 | 4 => json!(self.text()),
+                5 => (0..self.below(4)).map(|_| self.value(depth - 1)).collect(),
+                _ => self.object(depth - 1),
+            }
+        }
+
+        fn object(&mut self, depth: u32) -> Value {
+            let members = (0..self.below(5)).map(|_| (self.text(), self.value(depth)));
+            Value::Object(members.collect())
+        }
+    }
+
+    /// A complete stream with one metadata event after the text deltas.
+    fn with_metadata(id: &str, metadata: Value) -> Vec<Value> {
+        let mut evs = events(&["He", "llo"]);
+        for ev in &mut evs {
+            if let Some(response) = ev.get_mut("response") {
+                response["id"] = json!(id);
+            }
+        }
+        evs.insert(
+            5,
+            json!({"type": "response.metadata", "response_id": id, "metadata": metadata}),
+        );
+        number(evs)
+    }
+
+    fn assert_blanked(id: &str, metadata: Value) {
+        let evs = with_metadata(id, metadata);
+        let collected = collect(sse(&evs, true, "\n").as_bytes()).expect("released");
+        let released = collected.canonical().clone();
+        let text = std::str::from_utf8(&released).unwrap();
+        let data: Vec<Value> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .map(|d| serde_json::from_str(d).unwrap())
+            .collect();
+        let mut expected = evs;
+        expected[5] = json!({"type": "response.metadata", "sequence_number": 5,
+            "response_id": id, "metadata": {}});
+        assert_eq!(data, expected);
+        // Releasing the released stream again changes nothing.
+        let again = collect(&released).expect("released stream is valid");
+        assert_eq!(again.canonical(), &released);
+    }
+
+    #[test]
+    fn metadata_contents_never_survive_whatever_their_shape() {
+        assert_blanked("resp_1", json!({}));
+        assert_blanked(
+            "resp_1",
+            json!({"openai_chatgpt_moderation_metadata": {"unseen_key": {MARKER: [MARKER]}}}),
+        );
+        let mut gen = Gen(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..500 {
+            let metadata = gen.object(5);
+            assert_blanked("resp_1", metadata);
+        }
+    }
+
+    #[test]
+    fn metadata_response_id_is_serialized_not_interpolated() {
+        for id in [
+            "\"",
+            "\\",
+            "a\r\nb",
+            "\u{0}\u{e9}\u{4e2d}\u{1f600}",
+            "\",\"metadata\":{\"x\":1},\"y\":\"",
+        ] {
+            assert_blanked(id, json!({"a": MARKER}));
+        }
+    }
+
+    #[test]
+    fn metadata_wrapper_stays_closed() {
+        let good = with_metadata("resp_1", json!({"a": 1}));
+        let edit = |key: &str, value: Value| {
+            let mut evs = good.clone();
+            evs[5][key] = value;
+            sse(&evs, true, "\n")
+        };
+        for (key, value) in [
+            ("other", json!(MARKER)),
+            ("metadata", json!(null)),
+            ("metadata", json!([])),
+            ("metadata", json!(MARKER)),
+            ("response_id", json!("")),
+            ("response_id", json!(1)),
+        ] {
+            expect_err(edit(key, value).as_bytes(), E::Decode);
+        }
+        let mut missing = good.clone();
+        missing[5].as_object_mut().unwrap().remove("metadata");
+        expect_err(sse(&missing, true, "\n").as_bytes(), E::Decode);
+        expect_err(
+            edit("response_id", json!("resp_2")).as_bytes(),
+            E::Assembly(StreamStateError::ResponseIdMismatch),
+        );
+        let mut twice = good.clone();
+        twice.insert(6, good[5].clone());
+        expect_err(
+            sse(&number(twice), true, "\n").as_bytes(),
+            E::Assembly(StreamStateError::MetadataRepeated),
+        );
+        // Not expressible as a `Value`: duplicate keys and broken JSON.
+        let raw = sse(&good, true, "\n");
+        for (from, to) in [
+            (r#""metadata":{"a":1}"#, r#""metadata":{"a":1,"a":2}"#),
+            (r#""metadata":{"a":1}"#, r#""metadata":{"b":{"a":1,"a":2}}"#),
+            (r#""metadata":{"a":1}"#, r#""metadata":{"a":1},"metadata":{}"#),
+            (r#""metadata":{"a":1}"#, r#""metadata":{"a":1"#),
+        ] {
+            assert!(raw.contains(from));
+            expect_err(raw.replace(from, to).as_bytes(), E::Decode);
+        }
+    }
+
+    #[test]
+    fn metadata_input_and_output_both_count_against_the_bounds() {
+        let padded = with_metadata("resp_1", json!({"a": "x".repeat(4000)}));
+        let body = sse(&padded, true, "\n");
+        let limits = |stream: usize, frame: usize| SseLimits {
+            max_stream_bytes: stream,
+            max_frame_bytes: frame,
+        };
+        let frame = padded.iter().map(|v| super::tests::frame(v, true, "\n").len()).max().unwrap();
+        let run = |l: SseLimits| collect_with(l, &[body.as_bytes()]).map(|_| ());
+        assert_eq!(run(limits(body.len(), body.len())), Ok(()));
+        assert_eq!(run(limits(body.len() - 1, body.len())), Err(E::StreamTooLarge));
+        assert_eq!(run(limits(body.len(), frame)), Ok(()));
+        assert_eq!(run(limits(body.len(), 4000)), Err(E::FrameTooLarge));
+
+        // The rebuilt frame can be longer than its input: unnamed input gains
+        // an `event:` line. The exact released size is the bound.
+        let evs = with_metadata("resp_1", json!({}));
+        let unnamed = sse(&evs, false, "\n");
+        let size = collect(unnamed.as_bytes()).unwrap().canonical().len();
+        assert!(size > unnamed.len());
+        let run = |max| {
+            collect_with(limits(max, max), &[unnamed.as_bytes()]).map(|c| c.canonical().len())
+        };
+        assert_eq!(run(size), Ok(size));
+        assert_eq!(run(size - 1), Err(E::StreamTooLarge));
     }
 }

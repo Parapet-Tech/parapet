@@ -71,6 +71,8 @@ pub struct RuntimeConfig {
     /// OpenAI Responses streaming settings. Resolved and validated only;
     /// nothing reads them yet.
     pub responses_stream: ResponsesStreamConfig,
+    /// Inbound-shadow signal recording; `None` when `signal_log` is absent.
+    pub signal_log: Option<crate::signal_log::SignalLogSettings>,
 }
 
 // ---------------------------------------------------------------------------
@@ -307,6 +309,21 @@ pub struct L1Config {
     /// Per-specialist threshold overrides. Key = specialist name.
     /// If present, the ensemble scanner activates.
     pub specialists: HashMap<String, L1SpecialistConfig>,
+    /// Passage confirmation gate on the shipped harness path. Evaluation
+    /// builds only; `None` leaves the shipped verdict untouched.
+    pub passage_confirm: Option<L1PassageConfirmConfig>,
+}
+
+/// Passage confirmation gate settings, validated at load.
+#[derive(Debug, Clone, PartialEq)]
+pub struct L1PassageConfirmConfig {
+    /// Passage model identity, one of `l1_passage_gate::KNOWN_PASSAGE_MODELS`.
+    pub model: String,
+    /// Generalist blocks with score in `[threshold, threshold + band)` are
+    /// eligible for release. Finite and > 0.
+    pub band: f64,
+    /// Passage score at or above this confirms the block. Finite.
+    pub threshold: f64,
 }
 
 /// Per-specialist configuration for the L1 ensemble.

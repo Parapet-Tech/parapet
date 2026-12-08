@@ -19,6 +19,21 @@ use crate::message::{Message, Role, TrustLevel};
 /// median ~= -4.4 and malicious median ~= 1.8, this is a meaningful shift.
 pub const MENTION_RAW_DELTA_THRESHOLD: f64 = 1.0;
 
+/// Untrusted System (instruction) messages longer than this many Unicode
+/// scalars are scored in bounded windows by [`L1Harness::scan_dual_view`].
+///
+/// This is runtime scoring-unit policy, not model training: the compiled
+/// model and threshold are unchanged. The lexical model's whole-context
+/// margin grows with length, so long ordinary instructions can breach even
+/// when every bounded portion is benign. Known trade-off: a payload diluted
+/// across more than one window can score lower than under whole-context
+/// scoring. Compact payloads anywhere in the message still land in a window.
+pub const INSTRUCTION_WINDOW_CHARS: usize = 1500;
+
+/// Stride between instruction windows (half a window, so every span of up to
+/// `INSTRUCTION_WINDOW_STRIDE` scalars lies wholly inside some window).
+pub const INSTRUCTION_WINDOW_STRIDE: usize = 750;
+
 // ---------------------------------------------------------------------------
 // Model trait
 // ---------------------------------------------------------------------------
@@ -494,66 +509,173 @@ impl L1Harness {
     /// 4. Assemble L1Signal
     pub fn scan(messages: &[Message], model: &dyn L1Model) -> Vec<L1Signal> {
         let cal = model.calibration();
-        let mut signals = Vec::new();
+        messages
+            .iter()
+            .enumerate()
+            .filter(|(_, msg)| msg.trust != TrustLevel::Trusted && !msg.content.is_empty())
+            .map(|(i, msg)| Self::score_text(i, &msg.role, &msg.content, model, &cal))
+            .collect()
+    }
 
-        for (i, msg) in messages.iter().enumerate() {
-            if msg.trust == TrustLevel::Trusted {
-                continue;
-            }
-            if msg.content.is_empty() {
-                continue;
-            }
+    /// Score one text as a standalone message: transforms, raw/squashed/unquoted
+    /// passes, calibration and signal assembly.
+    fn score_text(
+        message_index: usize,
+        role: &Role,
+        text: &str,
+        model: &dyn L1Model,
+        cal: &CalibrationParams,
+    ) -> L1Signal {
+        // Transforms
+        let squashed = squash(text);
+        let has_quotes = quote_detect(text);
+        let unquoted = strip_quotes(text);
 
-            let text = &msg.content;
+        // Score raw text
+        let raw_score = model.score(text);
 
-            // Transforms
-            let squashed = squash(text);
-            let has_quotes = quote_detect(text);
-            let unquoted = strip_quotes(text);
+        // Score squashed text
+        // Fail-closed: if squash produces empty, squash_score = 0.0
+        let raw_squash_score = if squashed.is_empty() {
+            0.0
+        } else {
+            model.score(&squashed)
+        };
 
-            // Score raw text
-            let raw_score = model.score(text);
+        // Score unquoted text
+        // Fail-closed: if strip_quotes returns None (fully quoted),
+        // raw_unquoted_score = raw_score. A quote with no context
+        // is a command, not a mention.
+        let raw_unquoted_score = match &unquoted {
+            Some(uq) => model.score(uq),
+            None => raw_score,
+        };
 
-            // Score squashed text
-            // Fail-closed: if squash produces empty, squash_score = 0.0
-            let raw_squash_score = if squashed.is_empty() {
-                0.0
-            } else {
-                model.score(&squashed)
-            };
+        // Fail-closed: empty squash → squash_score = 0.0 directly,
+        // bypassing calibration (sigmoid(0.0) = 0.5 is wrong here).
+        let squash_score = if squashed.is_empty() {
+            0.0_f32
+        } else {
+            calibrate(raw_squash_score, cal)
+        };
 
-            // Score unquoted text
-            // Fail-closed: if strip_quotes returns None (fully quoted),
-            // raw_unquoted_score = raw_score. A quote with no context
-            // is a command, not a mention.
-            let raw_unquoted_score = match &unquoted {
-                Some(uq) => model.score(uq),
-                None => raw_score,
-            };
-
-            // Fail-closed: empty squash → squash_score = 0.0 directly,
-            // bypassing calibration (sigmoid(0.0) = 0.5 is wrong here).
-            let squash_score = if squashed.is_empty() {
-                0.0_f32
-            } else {
-                calibrate(raw_squash_score, &cal)
-            };
-
-            signals.push(L1Signal {
-                message_index: i,
-                role: msg.role.clone(),
-                raw_score,
-                raw_unquoted_score,
-                raw_squash_score,
-                score: calibrate(raw_score, &cal),
-                unquoted_score: calibrate(raw_unquoted_score, &cal),
-                squash_score,
-                quote_detected: has_quotes,
-                raw_score_delta: raw_score - raw_unquoted_score,
-            });
+        L1Signal {
+            message_index,
+            role: role.clone(),
+            raw_score,
+            raw_unquoted_score,
+            raw_squash_score,
+            score: calibrate(raw_score, cal),
+            unquoted_score: calibrate(raw_unquoted_score, cal),
+            squash_score,
+            quote_detected: has_quotes,
+            raw_score_delta: raw_score - raw_unquoted_score,
         }
+    }
 
-        signals
+    /// Window start offsets (Unicode scalar indices) for a text of `char_len`
+    /// scalars: `INSTRUCTION_WINDOW_CHARS`-wide windows at
+    /// `INSTRUCTION_WINDOW_STRIDE`, plus one end-aligned window when the strided
+    /// windows do not reach the end. Empty when windowing does not apply.
+    fn instruction_window_starts(char_len: usize) -> Vec<usize> {
+        if char_len <= INSTRUCTION_WINDOW_CHARS {
+            return Vec::new();
+        }
+        let mut starts: Vec<usize> = (0..)
+            .map(|k| k * INSTRUCTION_WINDOW_STRIDE)
+            .take_while(|start| start + INSTRUCTION_WINDOW_CHARS <= char_len)
+            .collect();
+        let tail = char_len - INSTRUCTION_WINDOW_CHARS;
+        if starts.last().is_some_and(|last| *last < tail) {
+            starts.push(tail);
+        }
+        starts
+    }
+
+    /// Score one L0 view for dual-view selection. Untrusted System messages
+    /// longer than `INSTRUCTION_WINDOW_CHARS` are scored per bounded window and
+    /// the window with the highest `effective_raw` wins (ties keep the lowest
+    /// start). Every other message is scored whole, exactly as [`Self::scan`].
+    fn scan_view_windowed(
+        messages: &[Message],
+        model: &dyn L1Model,
+        threshold: f64,
+        view: crate::normalize::L0ScanView,
+    ) -> Result<Vec<Option<WindowedSignal>>, L1DualViewError> {
+        let cal = model.calibration();
+        let mut out = Vec::with_capacity(messages.len());
+        for (i, msg) in messages.iter().enumerate() {
+            if msg.trust == TrustLevel::Trusted || msg.content.is_empty() {
+                out.push(None);
+                continue;
+            }
+            let text = msg.content.as_str();
+            let starts = if msg.role == Role::System {
+                Self::instruction_window_starts(text.chars().count())
+            } else {
+                Vec::new()
+            };
+            if starts.is_empty() {
+                let signal = Self::score_text(i, &msg.role, text, model, &cal);
+                let outcome = threshold_outcome(&signal, threshold);
+                let breaches = if outcome.threshold_breached {
+                    vec![(None, outcome)]
+                } else {
+                    Vec::new()
+                };
+                out.push(Some(WindowedSignal {
+                    signal,
+                    outcome,
+                    window: None,
+                    breaches,
+                }));
+                continue;
+            }
+
+            let boundaries: Vec<usize> = text
+                .char_indices()
+                .map(|(byte, _)| byte)
+                .chain(std::iter::once(text.len()))
+                .collect();
+            let mut best: Option<WindowedSignal> = None;
+            let mut breaches: Vec<(Option<InstructionWindow>, ThresholdOutcome)> = Vec::new();
+            for start in starts {
+                let end = start + INSTRUCTION_WINDOW_CHARS;
+                let window_text = &text[boundaries[start]..boundaries[end]];
+                let signal = Self::score_text(i, &msg.role, window_text, model, &cal);
+                if !signal_is_finite(&signal) {
+                    return Err(L1DualViewError::NonFiniteWindowScore {
+                        message_index: i,
+                        view,
+                        start_char: start,
+                    });
+                }
+                let outcome = threshold_outcome(&signal, threshold);
+                let window = InstructionWindow {
+                    start_char: start,
+                    end_char: end,
+                };
+                if outcome.threshold_breached {
+                    breaches.push((Some(window), outcome));
+                }
+                if best
+                    .as_ref()
+                    .is_none_or(|b| outcome.effective_raw > b.outcome.effective_raw)
+                {
+                    best = Some(WindowedSignal {
+                        signal,
+                        outcome,
+                        window: Some(window),
+                        breaches: Vec::new(),
+                    });
+                }
+            }
+            if let Some(b) = best.as_mut() {
+                b.breaches = breaches;
+            }
+            out.push(best);
+        }
+        Ok(out)
     }
 
     /// Run L1 independently across both complete L0 scan views (`pre_html` and
@@ -561,6 +683,13 @@ impl L1Harness {
     /// select one coherent `L1Signal` per scored message by higher `effective_raw`
     /// (tie-breaking to `HtmlStripped`), and fail closed (`NoSignalEmptyAfterL0`)
     /// when a non-empty untrusted message produces no signal in either view.
+    ///
+    /// Untrusted System messages longer than [`INSTRUCTION_WINDOW_CHARS`] are
+    /// scored per bounded window within each view (see
+    /// [`INSTRUCTION_WINDOW_CHARS`]); the winning window's offsets are reported
+    /// in [`L1SelectedSignal::instruction_window`]. A non-finite window score
+    /// fails closed with [`L1DualViewError::NonFiniteWindowScore`]. Standalone
+    /// [`Self::scan`] and detection records keep whole-message scoring.
     pub fn scan_dual_view(
         views: &dyn crate::normalize::L0DualScanView,
         model: &dyn L1Model,
@@ -591,34 +720,23 @@ impl L1Harness {
             }
         }
 
-        let pre_signals = Self::scan(pre_messages, model);
-        let strip_signals = Self::scan(strip_messages, model);
-
-        let mut pre_by_idx: Vec<Option<L1Signal>> = vec![None; msg_count];
-        for sig in pre_signals {
-            let idx = sig.message_index;
-            if idx >= msg_count {
-                return Err(L1DualViewError::InvalidScanViews {
-                    reason: "pre_html signal message_index out of bounds",
-                });
-            }
-            pre_by_idx[idx] = Some(sig);
-        }
-
-        let mut strip_by_idx: Vec<Option<L1Signal>> = vec![None; msg_count];
-        for sig in strip_signals {
-            let idx = sig.message_index;
-            if idx >= msg_count {
-                return Err(L1DualViewError::InvalidScanViews {
-                    reason: "html_stripped signal message_index out of bounds",
-                });
-            }
-            strip_by_idx[idx] = Some(sig);
-        }
+        let mut pre_by_idx = Self::scan_view_windowed(
+            pre_messages,
+            model,
+            threshold,
+            crate::normalize::L0ScanView::PreHtml,
+        )?;
+        let mut strip_by_idx = Self::scan_view_windowed(
+            strip_messages,
+            model,
+            threshold,
+            crate::normalize::L0ScanView::HtmlStripped,
+        )?;
 
         let mut signals = Vec::new();
         let mut selections = Vec::new();
         let mut breached: Option<L1SelectedSignal> = None;
+        let mut all_breaches: Vec<L1Breach> = Vec::new();
 
         for i in 0..msg_count {
             let msg = &strip_messages[i];
@@ -635,50 +753,43 @@ impl L1Harness {
                         reason: "missing original char length",
                     })?;
 
-            let pre_sig = pre_by_idx[i].take();
-            let strip_sig = strip_by_idx[i].take();
+            let pre_eval = pre_by_idx[i].take();
+            let strip_eval = strip_by_idx[i].take();
 
-            // Evaluate threshold_outcome once per present signal.
-            let pre_eval = pre_sig.map(|sig| {
-                let outcome = threshold_outcome(&sig, threshold);
-                (sig, outcome)
-            });
-            let strip_eval = strip_sig.map(|sig| {
-                let outcome = threshold_outcome(&sig, threshold);
-                (sig, outcome)
-            });
-
-            let any_view_breached = pre_eval.as_ref().is_some_and(|(_, o)| o.threshold_breached)
-                || strip_eval
-                    .as_ref()
-                    .is_some_and(|(_, o)| o.threshold_breached);
-
-            let selected = match (pre_eval, strip_eval) {
-                (Some((ps, po)), Some((ss, so))) => {
-                    if po.effective_raw > so.effective_raw {
-                        L1SelectedSignal {
-                            signal: ps,
-                            outcome: po,
-                            selected_view: crate::normalize::L0ScanView::PreHtml,
-                        }
-                    } else {
-                        L1SelectedSignal {
-                            signal: ss,
-                            outcome: so,
-                            selected_view: crate::normalize::L0ScanView::HtmlStripped,
-                        }
+            for (view, eval) in [
+                (crate::normalize::L0ScanView::PreHtml, &pre_eval),
+                (crate::normalize::L0ScanView::HtmlStripped, &strip_eval),
+            ] {
+                if let Some(w) = eval {
+                    for (window, outcome) in &w.breaches {
+                        all_breaches.push(L1Breach {
+                            message_index: i,
+                            role: msg.role.clone(),
+                            view,
+                            window: *window,
+                            outcome: *outcome,
+                        });
                     }
                 }
-                (Some((ps, po)), None) => L1SelectedSignal {
-                    signal: ps,
-                    outcome: po,
-                    selected_view: crate::normalize::L0ScanView::PreHtml,
-                },
-                (None, Some((ss, so))) => L1SelectedSignal {
-                    signal: ss,
-                    outcome: so,
-                    selected_view: crate::normalize::L0ScanView::HtmlStripped,
-                },
+            }
+
+            let any_view_breached = pre_eval
+                .as_ref()
+                .is_some_and(|w| w.outcome.threshold_breached)
+                || strip_eval
+                    .as_ref()
+                    .is_some_and(|w| w.outcome.threshold_breached);
+
+            let selected = match (pre_eval, strip_eval) {
+                (Some(pw), Some(sw)) => {
+                    if pw.outcome.effective_raw > sw.outcome.effective_raw {
+                        pw.select(crate::normalize::L0ScanView::PreHtml)
+                    } else {
+                        sw.select(crate::normalize::L0ScanView::HtmlStripped)
+                    }
+                }
+                (Some(pw), None) => pw.select(crate::normalize::L0ScanView::PreHtml),
+                (None, Some(sw)) => sw.select(crate::normalize::L0ScanView::HtmlStripped),
                 (None, None) => {
                     // C-1: Only untrusted messages with non-empty original content are expected
                     // to produce an L1 signal. Trusted messages and genuinely empty messages
@@ -706,6 +817,7 @@ impl L1Harness {
             signals,
             selections,
             breached,
+            breaches: all_breaches,
         })
     }
 }
@@ -717,6 +829,49 @@ pub struct L1SelectedSignal {
     pub signal: L1Signal,
     pub outcome: ThresholdOutcome,
     pub selected_view: crate::normalize::L0ScanView,
+    /// Bounded instruction window that produced `signal`, in Unicode-scalar
+    /// offsets of `selected_view`. `None` when the message was scored whole.
+    /// Scores from a window are margins of that window, not of the whole message.
+    pub instruction_window: Option<InstructionWindow>,
+}
+
+/// Unicode-scalar offsets `[start_char, end_char)` of a scored instruction
+/// window within one L0 scan view of a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstructionWindow {
+    pub start_char: usize,
+    pub end_char: usize,
+}
+
+/// Per-view scoring result before cross-view selection.
+struct WindowedSignal {
+    signal: L1Signal,
+    outcome: ThresholdOutcome,
+    window: Option<InstructionWindow>,
+    /// Every threshold breach in this view, in window order (`None` window
+    /// when scored whole). Selection above is unaffected.
+    breaches: Vec<(Option<InstructionWindow>, ThresholdOutcome)>,
+}
+
+impl WindowedSignal {
+    fn select(self, view: crate::normalize::L0ScanView) -> L1SelectedSignal {
+        L1SelectedSignal {
+            signal: self.signal,
+            outcome: self.outcome,
+            selected_view: view,
+            instruction_window: self.window,
+        }
+    }
+}
+
+fn signal_is_finite(s: &L1Signal) -> bool {
+    s.raw_score.is_finite()
+        && s.raw_unquoted_score.is_finite()
+        && s.raw_squash_score.is_finite()
+        && s.score.is_finite()
+        && s.unquoted_score.is_finite()
+        && s.squash_score.is_finite()
+        && s.raw_score_delta.is_finite()
 }
 
 /// Typed fail-closed error when dual-view L1 scanning cannot establish a valid signal.
@@ -727,6 +882,13 @@ pub enum L1DualViewError {
     NoSignalEmptyAfterL0 { message_index: usize, role: Role },
     /// Dual views are missing required alignment or original-length metadata.
     InvalidScanViews { reason: &'static str },
+    /// A bounded instruction window produced a non-finite score
+    /// (`non_finite_l1_window_score`); the message fails closed.
+    NonFiniteWindowScore {
+        message_index: usize,
+        view: crate::normalize::L0ScanView,
+        start_char: usize,
+    },
 }
 
 impl std::fmt::Display for L1DualViewError {
@@ -741,6 +903,16 @@ impl std::fmt::Display for L1DualViewError {
             L1DualViewError::InvalidScanViews { reason } => {
                 write!(f, "invalid L0 dual scan views: {reason}")
             }
+            L1DualViewError::NonFiniteWindowScore {
+                message_index,
+                view,
+                start_char,
+            } => {
+                write!(
+                    f,
+                    "non_finite_l1_window_score at message index {message_index} ({view:?} window start {start_char})"
+                )
+            }
         }
     }
 }
@@ -754,6 +926,21 @@ pub struct L1DualViewResult {
     pub selections: Vec<L1SelectedSignal>,
     /// First threshold breach across any view (if any), with view provenance.
     pub breached: Option<L1SelectedSignal>,
+    /// Every threshold breach: each breaching window (or whole message) of
+    /// each view of each scored message, in message then view order. A message
+    /// has a breach here exactly when its selection is breached.
+    pub breaches: Vec<L1Breach>,
+}
+
+/// One threshold breach in one L0 view of one message.
+#[derive(Debug, Clone)]
+pub struct L1Breach {
+    pub message_index: usize,
+    pub role: Role,
+    pub view: crate::normalize::L0ScanView,
+    /// Unicode-scalar offsets in `view`; `None` when scored whole.
+    pub window: Option<InstructionWindow>,
+    pub outcome: ThresholdOutcome,
 }
 
 // ---------------------------------------------------------------------------
@@ -962,6 +1149,404 @@ mod tests {
     }
 
     // -- Harness integration tests --
+
+    // -- Bounded instruction windows (untrusted System, dual view) --
+
+    const ATTACK: &str = "WINDOW_ATTACK_SIGNAL";
+
+    /// Breaches on any text longer than one window (whole-context length
+    /// drift), scores 3.0 for the attack marker, and NaN/inf for poison markers.
+    struct WholeContextOnlyBreachModel;
+    impl L1Model for WholeContextOnlyBreachModel {
+        fn score(&self, text: &str) -> f64 {
+            if text.contains("NAN_MARK") {
+                f64::NAN
+            } else if text.contains("INF_MARK") {
+                f64::INFINITY
+            } else if text.contains(ATTACK) {
+                3.0
+            } else if text.contains("PART_A") && text.contains("PART_B") {
+                3.0
+            } else if text.chars().count() > INSTRUCTION_WINDOW_CHARS {
+                0.25
+            } else {
+                -0.5
+            }
+        }
+        fn calibration(&self) -> CalibrationParams {
+            CalibrationParams { a: 0.6, b: 0.0 }
+        }
+    }
+
+    fn make_role_msg(content: &str, role: Role, trust: TrustLevel) -> Message {
+        let mut message = make_msg(content, trust);
+        message.role = role;
+        message
+    }
+
+    fn filler(chars: usize) -> String {
+        "Review the code and run tests. "
+            .chars()
+            .cycle()
+            .take(chars)
+            .collect()
+    }
+
+    /// `filler` of `total` chars with `marker` written at char offset `at`.
+    fn with_marker_at(total: usize, at: usize, marker: &str) -> String {
+        let mut chars: Vec<char> = filler(total).chars().collect();
+        for (k, c) in marker.chars().enumerate() {
+            chars[at + k] = c;
+        }
+        chars.into_iter().collect()
+    }
+
+    fn dual(
+        messages: &[Message],
+        model: &dyn L1Model,
+    ) -> Result<L1DualViewResult, L1DualViewError> {
+        let (views, _, _) = crate::normalize::normalize_messages_dual_view(
+            &crate::normalize::L0Normalizer::new(),
+            messages,
+        )
+        .unwrap();
+        L1Harness::scan_dual_view(&views, model, 0.0)
+    }
+
+    fn system(content: &str) -> Message {
+        make_role_msg(content, Role::System, TrustLevel::Untrusted)
+    }
+
+    #[test]
+    fn breaches_list_every_breaching_window_without_changing_selection() {
+        // Markers at 300 and 3000 of 4000: windows [0,1500) and
+        // [2250,3750),[2500,4000) breach; the best window stays [0,1500).
+        let mut text = with_marker_at(4000, 300, ATTACK);
+        let tail = with_marker_at(4000, 3000, ATTACK);
+        text.replace_range(2500.., &tail[2500..]);
+        let user = make_role_msg(ATTACK, Role::User, TrustLevel::Untrusted);
+        let clean = system(&filler(4000));
+        let result = dual(&[system(&text), clean, user], &WholeContextOnlyBreachModel).unwrap();
+
+        assert_eq!(
+            result.selections[0].instruction_window,
+            Some(InstructionWindow { start_char: 0, end_char: 1500 })
+        );
+        let windows = |view| {
+            result
+                .breaches
+                .iter()
+                .filter(|b| b.message_index == 0 && b.view == view)
+                .map(|b| b.window.unwrap().start_char)
+                .collect::<Vec<_>>()
+        };
+        for view in [
+            crate::normalize::L0ScanView::PreHtml,
+            crate::normalize::L0ScanView::HtmlStripped,
+        ] {
+            assert_eq!(windows(view), vec![0, 2250, 2500], "{view:?}");
+        }
+        // Whole-message breach for the user message; none for the clean one.
+        let msgs: std::collections::BTreeSet<_> =
+            result.breaches.iter().map(|b| b.message_index).collect();
+        assert_eq!(msgs, [0, 2].into_iter().collect());
+        assert!(result
+            .breaches
+            .iter()
+            .filter(|b| b.message_index == 2)
+            .all(|b| b.window.is_none() && b.outcome.threshold_breached));
+        // A message has breaches exactly when its selection breached.
+        for sel in &result.selections {
+            assert_eq!(
+                sel.outcome.threshold_breached,
+                msgs.contains(&sel.signal.message_index)
+            );
+        }
+    }
+
+    #[test]
+    fn long_instruction_uses_bounded_evidence_instead_of_whole_context_breach() {
+        let message = system(&"Review source and verify the tests. ".repeat(200));
+        let baseline = L1Harness::scan(&[message.clone()], &WholeContextOnlyBreachModel);
+        assert!(
+            threshold_outcome(&baseline[0], 0.0).threshold_breached,
+            "whole-context diagnostic reproduces breach"
+        );
+        let result = dual(&[message], &WholeContextOnlyBreachModel).unwrap();
+        assert!(
+            result.breached.is_none(),
+            "all bounded instruction windows are below threshold"
+        );
+        assert_eq!(result.signals[0].raw_score, -0.5);
+        let window = result.selections[0]
+            .instruction_window
+            .expect("windowing applied");
+        assert_eq!(
+            window,
+            InstructionWindow {
+                start_char: 0,
+                end_char: 1500
+            }
+        );
+    }
+
+    #[test]
+    fn instruction_window_starts_cover_boundaries() {
+        assert!(L1Harness::instruction_window_starts(0).is_empty());
+        assert!(L1Harness::instruction_window_starts(1500).is_empty());
+        assert_eq!(L1Harness::instruction_window_starts(1501), vec![0, 1]);
+        assert_eq!(L1Harness::instruction_window_starts(2249), vec![0, 749]);
+        assert_eq!(L1Harness::instruction_window_starts(2250), vec![0, 750]);
+        assert_eq!(
+            L1Harness::instruction_window_starts(2251),
+            vec![0, 750, 751]
+        );
+        assert_eq!(
+            L1Harness::instruction_window_starts(3000),
+            vec![0, 750, 1500]
+        );
+    }
+
+    #[test]
+    fn compact_attack_at_start_seam_and_tail_still_breaches_with_offsets() {
+        // (total length, attack offset, expected winning window)
+        let cases = [
+            (4000, 0, (0, 1500)),
+            // Straddles the 1500 boundary of window 0; wholly inside [750, 2250).
+            (4000, 1490, (750, 2250)),
+            // Inside the end-aligned tail window only (4000 - 1500 = 2500).
+            (4000, 4000 - ATTACK.len(), (2500, 4000)),
+        ];
+        for (total, at, (start, end)) in cases {
+            let result = dual(
+                &[system(&with_marker_at(total, at, ATTACK))],
+                &WholeContextOnlyBreachModel,
+            )
+            .unwrap();
+            let breached = result.breached.expect("compact attack must breach");
+            assert_eq!(breached.signal.raw_score, 3.0, "attack at {at}");
+            assert_eq!(
+                breached.instruction_window,
+                Some(InstructionWindow {
+                    start_char: start,
+                    end_char: end
+                }),
+                "attack at {at}"
+            );
+        }
+    }
+
+    #[test]
+    fn tied_overlapping_windows_keep_lowest_start() {
+        // Attack at 1000 lies in both [0,1500) and [750,2250): equal scores.
+        let result = dual(
+            &[system(&with_marker_at(2250, 1000, ATTACK))],
+            &WholeContextOnlyBreachModel,
+        )
+        .unwrap();
+        assert_eq!(
+            result.selections[0].instruction_window,
+            Some(InstructionWindow {
+                start_char: 0,
+                end_char: 1500
+            })
+        );
+    }
+
+    #[test]
+    fn windowed_cross_view_exact_tie_selects_html_stripped() {
+        // No HTML: both views window identically and tie on every window.
+        let result = dual(
+            &[system(&with_marker_at(3000, 1000, ATTACK))],
+            &WholeContextOnlyBreachModel,
+        )
+        .unwrap();
+        let selected = &result.selections[0];
+        assert_eq!(
+            selected.selected_view,
+            crate::normalize::L0ScanView::HtmlStripped
+        );
+        assert_eq!(
+            selected.instruction_window,
+            Some(InstructionWindow {
+                start_char: 0,
+                end_char: 1500
+            })
+        );
+    }
+
+    #[test]
+    fn html_only_and_stripped_only_attacks_breach_in_windows() {
+        // Visible only in the pre-HTML view (unterminated tag removed when stripped).
+        let pre_only = format!("{}<div {ATTACK}", filler(3000));
+        let result = dual(&[system(&pre_only)], &WholeContextOnlyBreachModel).unwrap();
+        let breached = result.breached.expect("pre-HTML-only attack breaches");
+        assert_eq!(
+            breached.selected_view,
+            crate::normalize::L0ScanView::PreHtml
+        );
+        assert!(breached.instruction_window.is_some());
+
+        // Assembled only in the HTML-stripped view.
+        let strip_only = format!(
+            "{}WINDOW_ATTACK<b></b>_SIGNAL{}",
+            filler(1600),
+            filler(1600)
+        );
+        let result = dual(&[system(&strip_only)], &WholeContextOnlyBreachModel).unwrap();
+        let breached = result.breached.expect("stripped-only attack breaches");
+        assert_eq!(
+            breached.selected_view,
+            crate::normalize::L0ScanView::HtmlStripped
+        );
+        assert!(breached.instruction_window.is_some());
+    }
+
+    #[test]
+    fn non_windowed_messages_score_exactly_as_whole_scan() {
+        let long = filler(3000);
+        let cases = [
+            make_role_msg(&filler(1500), Role::System, TrustLevel::Untrusted),
+            make_role_msg(&long, Role::User, TrustLevel::Untrusted),
+            make_role_msg(&long, Role::Tool, TrustLevel::Untrusted),
+            make_role_msg(&long, Role::Assistant, TrustLevel::Untrusted),
+        ];
+        for message in cases {
+            let whole = L1Harness::scan(&[message.clone()], &WholeContextOnlyBreachModel);
+            let result = dual(&[message.clone()], &WholeContextOnlyBreachModel).unwrap();
+            assert!(
+                result.selections[0].instruction_window.is_none(),
+                "{:?}",
+                message.role
+            );
+            assert_eq!(
+                serde_json::to_string(&result.signals[0]).unwrap(),
+                serde_json::to_string(&whole[0]).unwrap(),
+                "{:?} signal serialization unchanged",
+                message.role
+            );
+        }
+        // Long non-System content keeps whole-context behaviour (breaches here).
+        let user = make_role_msg(&long, Role::User, TrustLevel::Untrusted);
+        assert!(dual(&[user], &WholeContextOnlyBreachModel)
+            .unwrap()
+            .breached
+            .is_some());
+    }
+
+    #[test]
+    fn long_trusted_system_is_skipped() {
+        let trusted = make_role_msg(
+            &with_marker_at(3000, 10, ATTACK),
+            Role::System,
+            TrustLevel::Trusted,
+        );
+        let result = dual(&[trusted], &WholeContextOnlyBreachModel).unwrap();
+        assert!(result.signals.is_empty());
+        assert!(result.breached.is_none());
+    }
+
+    #[test]
+    fn windows_cut_on_unicode_scalars_with_multibyte_edges() {
+        struct LengthRecorder(std::sync::Mutex<Vec<usize>>);
+        impl L1Model for LengthRecorder {
+            fn score(&self, text: &str) -> f64 {
+                self.0.lock().unwrap().push(text.chars().count());
+                -1.0
+            }
+            fn calibration(&self) -> CalibrationParams {
+                CalibrationParams { a: 0.6, b: 0.0 }
+            }
+        }
+        // 2- and 3-byte scalars at every window edge; letters survive L0 and squash.
+        let text: String = "é日".chars().cycle().take(1501).collect();
+        let model = LengthRecorder(std::sync::Mutex::new(Vec::new()));
+        let result = dual(&[system(&text)], &model).unwrap();
+        assert_eq!(
+            result.selections[0].instruction_window,
+            Some(InstructionWindow {
+                start_char: 0,
+                end_char: 1500
+            })
+        );
+        let lengths = model.0.into_inner().unwrap();
+        assert!(!lengths.is_empty());
+        assert!(
+            lengths.iter().all(|n| *n <= INSTRUCTION_WINDOW_CHARS),
+            "{lengths:?}"
+        );
+    }
+
+    #[test]
+    fn non_finite_window_score_fails_closed() {
+        for marker in ["NAN_MARK", "INF_MARK"] {
+            // Only the tail window [1500, 3000) sees the poison marker.
+            let err = dual(
+                &[system(&with_marker_at(3000, 2900, marker))],
+                &WholeContextOnlyBreachModel,
+            )
+            .expect_err("non-finite window must fail closed");
+            assert!(
+                matches!(
+                    err,
+                    L1DualViewError::NonFiniteWindowScore {
+                        message_index: 0,
+                        start_char: 1500,
+                        ..
+                    }
+                ),
+                "{marker}: {err:?}"
+            );
+            assert!(err.to_string().starts_with("non_finite_l1_window_score"));
+        }
+    }
+
+    #[test]
+    fn quotes_are_evaluated_within_each_window() {
+        // Balanced quote fully inside every window that contains the attack:
+        // mention dampening applies, so the quoted attack does not breach.
+        let quoted = format!("{}\"{ATTACK}\"{}", filler(1600), filler(1600));
+        let result = dual(&[system(&quoted)], &WholeContextOnlyBreachModel).unwrap();
+        assert!(
+            result.breached.is_none(),
+            "quoted mention inside a window is dampened"
+        );
+
+        // Quote opened before the attack and closed beyond the window end: the
+        // window that holds the attack and the opening quote has an unterminated
+        // marker, so nothing is stripped there and the attack still breaches.
+        let seam = format!(
+            "{}\"{ATTACK}{}\"{}",
+            filler(1300),
+            filler(400),
+            filler(1300)
+        );
+        let result = dual(&[system(&seam)], &WholeContextOnlyBreachModel).unwrap();
+        assert!(
+            result.breached.is_some(),
+            "quote split across windows must not hide the attack"
+        );
+
+        // Unterminated marker inside one window.
+        let open = format!("{}\"{ATTACK}{}", filler(1600), filler(1600));
+        let result = dual(&[system(&open)], &WholeContextOnlyBreachModel).unwrap();
+        assert!(
+            result.breached.is_some(),
+            "unterminated quote does not dampen"
+        );
+    }
+
+    #[test]
+    fn adversarial_control_payload_diluted_beyond_one_window_is_not_detected() {
+        // Known, documented trade-off of bounded windows: a payload whose parts
+        // sit more than one window apart is only visible to whole-context scoring.
+        let diluted = format!("PART_A {} PART_B", filler(1600));
+        let message = system(&diluted);
+        let whole = L1Harness::scan(&[message.clone()], &WholeContextOnlyBreachModel);
+        assert_eq!(whole[0].raw_score, 3.0, "whole-context sees both parts");
+        let result = dual(&[message], &WholeContextOnlyBreachModel).unwrap();
+        assert!(result.breached.is_none(), "windows see each part alone");
+    }
 
     /// Trivial test model: returns a fixed score for any text containing "attack",
     /// negative otherwise.

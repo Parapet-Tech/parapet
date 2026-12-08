@@ -125,6 +125,13 @@ async fn main() {
             .l1
             .as_ref()
             .expect("L1 config required for --l1-scores");
+        if l1_config.passage_confirm.is_some() {
+            eprintln!(
+                "--l1-scores scores the legacy ensemble and bypasses the L1 passage gate; \
+                 run without --l1-scores to evaluate a passage_confirm config"
+            );
+            std::process::exit(2);
+        }
 
         let scanner = EnsembleL1Scanner::new(
             &l1_config.specialists,

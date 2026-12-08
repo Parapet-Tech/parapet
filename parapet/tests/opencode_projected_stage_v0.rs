@@ -246,6 +246,7 @@ fn rig_with_config(
         signal_extractor: Arc::new(DefaultSignalExtractor::new()),
         verdict_combiner: Arc::new(DefaultVerdictCombiner::new()),
         emit_l1_signals: false,
+        l1_passage_gate: None,
     };
     Rig {
         engine: Arc::new(EngineUpstreamClient::new_with(deps)),
@@ -2234,6 +2235,7 @@ fn rig_with_l1_signals(yaml: &str, model: Option<Arc<dyn L1Model>>) -> Rig {
         signal_extractor: Arc::new(DefaultSignalExtractor::new()),
         verdict_combiner: Arc::new(DefaultVerdictCombiner::new()),
         emit_l1_signals: true,
+        l1_passage_gate: None,
     };
     Rig {
         engine: Arc::new(EngineUpstreamClient::new_with(deps)),
@@ -3235,6 +3237,7 @@ fn engine_with(
         signal_extractor: Arc::new(DefaultSignalExtractor::new()),
         verdict_combiner: Arc::new(DefaultVerdictCombiner::new()),
         emit_l1_signals: true,
+        l1_passage_gate: None,
     }))
 }
 

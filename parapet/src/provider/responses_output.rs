@@ -27,10 +27,11 @@
 // non-stream decoder always refuses non-null `encrypted_content`.
 
 use super::responses::{
-    allow_keys, decode_function_tool, empty_array_or_absent, enum_value, invalid, nullable_bool,
+    allow_keys, decode_tool_definition, empty_array_or_absent, enum_value, invalid, nullable_bool,
     nullable_enum, nullable_object, nullable_string, optional_string, parse_arguments,
-    required_string, validate_metadata, validate_reasoning_config, validate_text_config,
-    validate_tool_choice, JsonParseError, JsonParser, StrictJsonParser,
+    required_string, validate_custom_call_context, validate_metadata, validate_phase,
+    validate_reasoning_config, validate_text_config, validate_tool_choice, JsonParseError,
+    JsonParser, StrictJsonParser, ToolDefinitionProjection,
 };
 use super::ProviderError;
 use crate::message::ToolCall;
@@ -194,9 +195,32 @@ pub struct DecodedResponse {
     tool_calls: Vec<ToolCall>,
     /// Withheld `encrypted_content` by `output[]` index, in array order.
     encrypted: Vec<(usize, EncryptedReasoningContent)>,
+    /// Bounded provider-chosen labels and map keys outside `output[]`, in
+    /// the order they are released: wire order on
+    /// a stream, sorted keys otherwise. Not model text, but output policy must scan them.
+    labels: Vec<String>,
 }
 
 impl DecodedResponse {
+    /// Every open-valued label and map key accepted outside `output[]`.
+    pub fn labels(&self) -> &[String] {
+        &self.labels
+    }
+
+    /// The stream decoder reorders labels to match the released bytes.
+    pub(super) fn labels_mut(&mut self) -> &mut Vec<String> {
+        &mut self.labels
+    }
+
+    /// Validated message `phase` at `output[index]`; null counts as absent.
+    pub(super) fn message_phase(&self, index: usize) -> Option<&'static str> {
+        let item = self.root.get("output")?.get(index)?;
+        match item.get("type").and_then(Value::as_str) {
+            Some("message") => phase_value(item.get("phase")),
+            _ => None,
+        }
+    }
+
     /// The `encrypted_content` of the reasoning item at `output[index]`;
     /// `None` when absent or null. On a stream terminal snapshot this is the
     /// continuation authority (E-4e).
@@ -212,7 +236,7 @@ impl DecodedResponse {
         &self.texts
     }
 
-    /// Function calls in `output[]` order.
+    /// Function/custom calls in `output[]` order.
     pub fn tool_calls(&self) -> &[ToolCall] {
         &self.tool_calls
     }
@@ -233,6 +257,7 @@ impl DecodedResponse {
                 let kind = match item.get("type").and_then(Value::as_str) {
                     Some("message") => OutputItemKind::Message,
                     Some("function_call") => OutputItemKind::FunctionCall,
+                    Some("custom_tool_call") => OutputItemKind::CustomToolCall,
                     Some("reasoning") => OutputItemKind::Reasoning,
                     _ => unreachable!("decode_response_value accepted only known item types"),
                 };
@@ -241,16 +266,18 @@ impl DecodedResponse {
             .collect()
     }
 
-    /// Exact wire `(call_id, name, arguments)` of the `function_call` item at
-    /// `output[index]`; `None` for any other item or index. Decoding already
-    /// validated all three as strings.
-    pub(super) fn raw_function_call(&self, index: usize) -> Option<(&str, &str, &str)> {
+    /// Exact wire `(call_id, name, raw)` of a function/custom call at
+    /// `output[index]`, using arguments/input respectively. Decoding validated
+    /// all three as strings; kind identity is checked separately.
+    pub(super) fn raw_tool_call(&self, index: usize) -> Option<(&str, &str, &str)> {
         let item = self.root.get("output")?.get(index)?;
-        if item.get("type").and_then(Value::as_str) != Some("function_call") {
-            return None;
-        }
+        let raw_key = match item.get("type").and_then(Value::as_str) {
+            Some("function_call") => "arguments",
+            Some("custom_tool_call") => "input",
+            _ => return None,
+        };
         let field = |key| item.get(key).and_then(Value::as_str);
-        Some((field("call_id")?, field("name")?, field("arguments")?))
+        Some((field("call_id")?, field("name")?, field(raw_key)?))
     }
 
     /// Replace every text segment, in [`Self::texts`] order, with the
@@ -277,6 +304,7 @@ impl DecodedResponse {
             texts,
             tool_calls: self.tool_calls.clone(),
             encrypted: self.encrypted.clone(),
+            labels: self.labels.clone(),
         })
     }
 
@@ -380,7 +408,8 @@ pub(super) fn decode_response_value(
         .as_object()
         .ok_or_else(|| invalid("response body must be a JSON object"))?;
 
-    validate_top_level(obj, expected)?;
+    let mut labels = Vec::new();
+    validate_top_level(obj, expected, &mut labels)?;
 
     let items = match obj.get("output") {
         Some(Value::Array(items)) => items,
@@ -419,6 +448,7 @@ pub(super) fn decode_response_value(
         texts: view.texts,
         tool_calls: view.tool_calls,
         encrypted,
+        labels,
     })
 }
 
@@ -441,6 +471,7 @@ fn withhold_encrypted(root: &mut Value, index: usize) -> EncryptedReasoningConte
 fn validate_top_level(
     root: &Map<String, Value>,
     expected: ResponseStatus,
+    labels: &mut Vec<String>,
 ) -> Result<(), ProviderError> {
     enum_value(
         root.get("object").unwrap_or(&Value::Null),
@@ -456,14 +487,14 @@ fn validate_top_level(
             }
             "created_at" | "completed_at" | "max_output_tokens" | "max_tool_calls"
             | "top_logprobs" => nullable_count(value, key)?,
-            "temperature" | "top_p" => {
+            "temperature" | "top_p" | "frequency_penalty" | "presence_penalty" => {
                 if !(value.is_null() || value.is_number()) {
                     return Err(invalid(format!("{key} must be a number or null")));
                 }
             }
             "status" => enum_value(value, expected.statuses(), key)?,
             "error" => validate_error(value, expected)?,
-            "previous_response_id" | "conversation" | "prompt" => {
+            "previous_response_id" | "conversation" | "prompt" | "moderation" => {
                 if !value.is_null() {
                     return Err(invalid(format!("{key} must be null")));
                 }
@@ -492,9 +523,13 @@ fn validate_top_level(
             )?,
             "prompt_cache_retention" => nullable_enum(value, &["in-memory", "24h"], key)?,
             "metadata" => validate_metadata(value)?,
-            "reasoning" => validate_reasoning_config(value)?,
+            "input_transformations" => empty_array_or_absent(root, key, "response")?,
+            "access_programs" => validate_label_object(value, "cyber", key, labels)?,
+            "image" => validate_label_object(value, "context_compression", key, labels)?,
+            "tool_usage" => validate_tool_usage(value)?,
+            "reasoning" => validate_reasoning_echo(value, labels)?,
             "text" => validate_text_config(value)?,
-            "usage" => validate_usage(value)?,
+            "usage" => validate_usage(value, labels)?,
             _ => return Err(invalid("response has an unsupported top-level field")),
         }
     }
@@ -514,11 +549,11 @@ fn validate_top_level(
         None | Some(Value::Null) => {}
         Some(Value::Array(tools)) => {
             for (i, tool) in tools.iter().enumerate() {
-                let name = decode_function_tool(tool, &format!("tools[{i}]"))?.name;
-                if tool_names.contains(&name) {
+                let projection = decode_tool_echo(tool, &format!("tools[{i}]"))?;
+                if tool_names.iter().any(|(_, name)| name == &projection.name) {
                     return Err(invalid(format!("tools[{i}].name is a duplicate")));
                 }
-                tool_names.push(name);
+                tool_names.push((projection.kind, projection.name));
             }
         }
         Some(_) => return Err(invalid("tools must be an array or null")),
@@ -545,7 +580,199 @@ fn validate_error(value: &Value, expected: ResponseStatus) -> Result<(), Provide
     Ok(())
 }
 
-fn validate_usage(value: &Value) -> Result<(), ProviderError> {
+/// Longest accepted label and map key, in bytes.
+const MAX_LABEL_BYTES: usize = 64;
+const MAX_ATTRIBUTION_KEY_BYTES: usize = 128;
+const MAX_ATTRIBUTION_ENTRIES: usize = 1024;
+
+/// Accept a short setting-like token and record it for output policy.
+pub(super) fn push_label(
+    value: &str,
+    at: &str,
+    labels: &mut Vec<String>,
+) -> Result<(), ProviderError> {
+    push_token(value, MAX_LABEL_BYTES, b"_.+-", at, labels)
+}
+
+fn push_token(
+    value: &str,
+    max: usize,
+    extra: &[u8],
+    at: &str,
+    labels: &mut Vec<String>,
+) -> Result<(), ProviderError> {
+    let ok = !value.is_empty()
+        && value.len() <= max
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || extra.contains(&b));
+    if !ok {
+        return Err(invalid(format!("{at} is not a short label")));
+    }
+    labels.push(value.to_string());
+    Ok(())
+}
+
+/// Null, or an object holding at most one label under `field`.
+fn validate_label_object(
+    value: &Value,
+    field: &str,
+    at: &str,
+    labels: &mut Vec<String>,
+) -> Result<(), ProviderError> {
+    let Some(obj) = nullable_object(value, at)? else {
+        return Ok(());
+    };
+    allow_keys(obj, &[field], at)?;
+    nullable_label(obj.get(field), &format!("{at}.{field}"), labels)
+}
+
+fn nullable_label(
+    value: Option<&Value>,
+    at: &str,
+    labels: &mut Vec<String>,
+) -> Result<(), ProviderError> {
+    match value {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(s)) => push_label(s, at, labels),
+        Some(_) => Err(invalid(format!("{at} must be a string or null"))),
+    }
+}
+
+/// Response echo of `reasoning`: the request shape plus the provider-added
+/// `context` and `mode`. The request decoder keeps refusing both.
+fn validate_reasoning_echo(value: &Value, labels: &mut Vec<String>) -> Result<(), ProviderError> {
+    let Some(obj) = nullable_object(value, "reasoning")? else {
+        return Ok(());
+    };
+    let mut request_shape = obj.clone();
+    for key in ["context", "mode"] {
+        nullable_label(obj.get(key), &format!("reasoning.{key}"), labels)?;
+        request_shape.remove(key);
+    }
+    validate_reasoning_config(&Value::Object(request_shape))
+}
+
+/// Response echo of one tool: the request shape plus, on function tools, a
+/// null `output_schema`. A non-null one stays refused: it is uninspected.
+fn decode_tool_echo(tool: &Value, at: &str) -> Result<ToolDefinitionProjection, ProviderError> {
+    match tool.as_object() {
+        Some(obj)
+            if obj.get("type").and_then(Value::as_str) == Some("function")
+                && obj.get("output_schema").is_some_and(Value::is_null) =>
+        {
+            let mut request_shape = obj.clone();
+            request_shape.remove("output_schema");
+            decode_tool_definition(&Value::Object(request_shape), at)
+        }
+        _ => decode_tool_definition(tool, at),
+    }
+}
+
+/// Null, or a closed object whose every value is a count.
+fn validate_counts(value: &Value, keys: &[&str], at: &str) -> Result<(), ProviderError> {
+    let Some(obj) = nullable_object(value, at)? else {
+        return Ok(());
+    };
+    allow_keys(obj, keys, at)?;
+    for (key, value) in obj {
+        nullable_count(value, &format!("{at}.{key}"))?;
+    }
+    Ok(())
+}
+
+fn validate_tool_usage(value: &Value) -> Result<(), ProviderError> {
+    let Some(obj) = nullable_object(value, "tool_usage")? else {
+        return Ok(());
+    };
+    allow_keys(obj, &["image_gen", "web_search"], "tool_usage")?;
+    if let Some(search) = obj.get("web_search") {
+        validate_counts(search, &["num_requests"], "tool_usage.web_search")?;
+    }
+    let at = "tool_usage.image_gen";
+    if let Some(image) = nullable_object(obj.get("image_gen").unwrap_or(&Value::Null), at)? {
+        allow_keys(
+            image,
+            &[
+                "input_tokens",
+                "input_tokens_details",
+                "output_tokens",
+                "output_tokens_details",
+                "total_tokens",
+            ],
+            at,
+        )?;
+        for (key, value) in image {
+            let at = format!("{at}.{key}");
+            match key.as_str() {
+                "input_tokens_details" | "output_tokens_details" => {
+                    validate_counts(value, &["image_tokens", "text_tokens"], &at)?
+                }
+                _ => nullable_count(value, &at)?,
+            }
+        }
+    }
+    Ok(())
+}
+
+const ATTRIBUTION_COUNTS: [&str; 4] = [
+    "input_tokens",
+    "output_tokens",
+    "cached_tokens",
+    "cache_write_tokens",
+];
+
+/// Token counts per request/output item. Item keys are provider-chosen.
+fn validate_attribution(value: &Value, labels: &mut Vec<String>) -> Result<(), ProviderError> {
+    let at = "usage.attribution";
+    let Some(obj) = nullable_object(value, at)? else {
+        return Ok(());
+    };
+    allow_keys(obj, &["items", "request_fields"], at)?;
+    let items_at = "usage.attribution.items";
+    if let Some(items) = nullable_object(obj.get("items").unwrap_or(&Value::Null), items_at)? {
+        if items.len() > MAX_ATTRIBUTION_ENTRIES {
+            return Err(invalid(format!("{items_at} has too many entries")));
+        }
+        for (key, entry) in items {
+            push_token(
+                key,
+                MAX_ATTRIBUTION_KEY_BYTES,
+                b"_.+-:/[]",
+                "usage.attribution.items key",
+                labels,
+            )?;
+            let mut counts = entry
+                .as_object()
+                .ok_or_else(|| invalid(format!("{items_at} entry must be an object")))?
+                .clone();
+            match counts.remove("content") {
+                None | Some(Value::Null) => {}
+                Some(Value::Array(parts)) if parts.len() <= MAX_ATTRIBUTION_ENTRIES => {
+                    for part in &parts {
+                        validate_counts(part, &ATTRIBUTION_COUNTS, items_at)?;
+                    }
+                }
+                Some(_) => {
+                    return Err(invalid(format!("{items_at} content must be a short array")))
+                }
+            }
+            validate_counts(&Value::Object(counts), &ATTRIBUTION_COUNTS, items_at)?;
+        }
+    }
+    let fields_at = "usage.attribution.request_fields";
+    if let Some(fields) =
+        nullable_object(obj.get("request_fields").unwrap_or(&Value::Null), fields_at)?
+    {
+        allow_keys(fields, &["tools"], fields_at)?;
+        if let Some(tools) = fields.get("tools") {
+            validate_counts(tools, &ATTRIBUTION_COUNTS, fields_at)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_usage(value: &Value, labels: &mut Vec<String>) -> Result<(), ProviderError> {
     let Some(obj) = nullable_object(value, "usage")? else {
         return Ok(());
     };
@@ -557,29 +784,42 @@ fn validate_usage(value: &Value) -> Result<(), ProviderError> {
             "output_tokens",
             "output_tokens_details",
             "total_tokens",
+            "attribution",
         ],
         "usage",
     )?;
+    if let Some(attribution) = obj.get("attribution") {
+        validate_attribution(attribution, labels)?;
+    }
     for key in ["input_tokens", "output_tokens", "total_tokens"] {
         nullable_count(
             obj.get(key).unwrap_or(&Value::Null),
             &format!("usage.{key}"),
         )?;
     }
-    for (key, count) in [
-        ("input_tokens_details", "cached_tokens"),
-        ("output_tokens_details", "reasoning_tokens"),
-    ] {
-        let at = format!("usage.{key}");
-        if let Some(details) = nullable_object(obj.get(key).unwrap_or(&Value::Null), &at)? {
-            allow_keys(details, &[count], &at)?;
-            nullable_count(
-                details.get(count).unwrap_or(&Value::Null),
-                &format!("{at}.{count}"),
+    let at = "usage.input_tokens_details";
+    if let Some(details) =
+        nullable_object(obj.get("input_tokens_details").unwrap_or(&Value::Null), at)?
+    {
+        let mut counts = details.clone();
+        if let Some(writes) = counts.remove("cache_write_tokens_details") {
+            validate_counts(
+                &writes,
+                &["ttl_12h_tokens", "ttl_30m_tokens"],
+                "usage.input_tokens_details.cache_write_tokens_details",
             )?;
         }
+        validate_counts(
+            &Value::Object(counts),
+            &["cached_tokens", "cache_write_tokens"],
+            at,
+        )?;
     }
-    Ok(())
+    validate_counts(
+        obj.get("output_tokens_details").unwrap_or(&Value::Null),
+        &["reasoning_tokens"],
+        "usage.output_tokens_details",
+    )
 }
 
 fn nullable_count(value: &Value, at: &str) -> Result<(), ProviderError> {
@@ -637,6 +877,9 @@ impl OutputView {
             "function_call" => self
                 .decode_function_call(parser, obj, &at)
                 .map(|()| OutputItemKind::FunctionCall),
+            "custom_tool_call" => self
+                .decode_custom_call(obj, &at)
+                .map(|()| OutputItemKind::CustomToolCall),
             "reasoning" => self
                 .decode_reasoning(obj, index, &at)
                 .map(|()| OutputItemKind::Reasoning),
@@ -650,8 +893,13 @@ impl OutputView {
         index: usize,
         at: &str,
     ) -> Result<(), ProviderError> {
-        allow_keys(obj, &["type", "id", "status", "role", "content"], at)?;
+        allow_keys(
+            obj,
+            &["type", "id", "status", "role", "content", "phase"],
+            at,
+        )?;
         validate_item_meta(obj, at)?;
+        validate_phase(obj, at)?;
         if required_string(obj, "role", at)? != "assistant" {
             return Err(ProviderError::InvalidRole(format!("{at}.role")));
         }
@@ -688,6 +936,42 @@ impl OutputView {
             id: call_id.to_string(),
             name: name.to_string(),
             arguments,
+        });
+        Ok(())
+    }
+
+    fn decode_custom_call(
+        &mut self,
+        obj: &Map<String, Value>,
+        at: &str,
+    ) -> Result<(), ProviderError> {
+        allow_keys(
+            obj,
+            &[
+                "type",
+                "id",
+                "status",
+                "call_id",
+                "name",
+                "input",
+                "caller",
+                "namespace",
+                "async",
+            ],
+            at,
+        )?;
+        validate_item_meta(obj, at)?;
+        validate_custom_call_context(obj, at)?;
+        let call_id = non_empty_string(obj, "call_id", at)?;
+        let name = non_empty_string(obj, "name", at)?;
+        let raw = required_string(obj, "input", at)?;
+        if self.tool_calls.iter().any(|call| call.id == call_id) {
+            return Err(invalid(format!("{at}.call_id is a duplicate")));
+        }
+        self.tool_calls.push(ToolCall {
+            id: call_id.to_owned(),
+            name: name.to_owned(),
+            arguments: serde_json::json!({"input": raw}),
         });
         Ok(())
     }
@@ -830,6 +1114,7 @@ pub(super) fn is_opaque_byte(b: u8) -> bool {
 pub enum OutputItemKind {
     Message,
     FunctionCall,
+    CustomToolCall,
     Reasoning,
 }
 
@@ -858,6 +1143,19 @@ pub(super) fn decode_message_part<'a>(
         _ => return Err(invalid(format!("{at} has an unsupported content type"))),
     };
     Ok((kind, field, required_string(part, field, at)?))
+}
+
+fn phase_value(value: Option<&Value>) -> Option<&'static str> {
+    match value.and_then(Value::as_str) {
+        Some("commentary") => Some("commentary"),
+        Some("final_answer") => Some("final_answer"),
+        _ => None,
+    }
+}
+
+/// Phase of a message item already accepted by [`OutputView::decode_item`].
+pub(super) fn item_phase(obj: &Map<String, Value>) -> Option<&'static str> {
+    phase_value(obj.get("phase"))
 }
 
 /// `id` and `status` on every output item: provider-assigned, not model text.
@@ -1009,6 +1307,69 @@ mod tests {
                 (OutputText, "T3", 4),
             ]
         );
+    }
+
+    #[test]
+    fn custom_lifecycle_output_preserves_native_wire_and_constraint_input() {
+        let raw = "read double.py\nnot JSON {literal}";
+        let body = minimal(
+            json!([{"type": "custom_tool_call", "id": "ctc_read", "status": "completed",
+            "call_id": "call_read", "name": "read_source", "input": raw}]),
+        );
+        let decoded = decode(&body).unwrap();
+        assert_eq!(decoded.tool_calls()[0].arguments, json!({"input": raw}));
+        assert_eq!(decoded.tool_calls()[0].name, "read_source");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&decoded.to_json_bytes()).unwrap(),
+            body
+        );
+    }
+
+    #[test]
+    fn custom_lifecycle_direct_metadata_and_duplicate_identity_are_checked() {
+        let call = json!({"type": "custom_tool_call", "id": "ctc_1", "call_id": "call_1", "name": "read_source", "input": ""});
+        for metadata in [
+            json!({}),
+            json!({"namespace": null, "caller": null, "async": false}),
+            json!({"namespace": "", "caller": {"type": "direct"}}),
+        ] {
+            let mut item = call.clone();
+            item.as_object_mut()
+                .unwrap()
+                .extend(metadata.as_object().unwrap().clone());
+            assert!(decode(&minimal(json!([item]))).is_ok());
+        }
+        for metadata in [
+            json!({"input": null}),
+            json!({"input": {"x": 1}}),
+            json!({"name": ""}),
+            json!({"call_id": ""}),
+            json!({"namespace": "remote"}),
+            json!({"caller": {"type": "program", "caller_id": "program_1"}}),
+            json!({"async": true}),
+        ] {
+            let mut item = call.clone();
+            item.as_object_mut()
+                .unwrap()
+                .extend(metadata.as_object().unwrap().clone());
+            assert!(decode(&minimal(json!([item]))).is_err());
+        }
+        let function = json!({"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read_source", "arguments": "{}"});
+        assert!(decode(&minimal(json!([function, call]))).is_err());
+    }
+
+    #[test]
+    fn custom_tool_metadata_echo_uses_the_native_validator_and_choice_kind() {
+        let mut body = minimal(json!([]));
+        body["tools"] = json!([{"type": "custom", "name": "edit_snippet", "format": {
+            "type": "grammar", "syntax": "lark", "definition": "start: \"edit\""}}]);
+        body["tool_choice"] = json!({"type": "custom", "name": "edit_snippet"});
+        assert!(decode(&body).is_ok());
+        body["tool_choice"]["type"] = json!("function");
+        assert!(decode(&body).is_err());
+        body["tool_choice"]["type"] = json!("custom");
+        body["tools"][0]["format"]["syntax"] = json!("unknown");
+        assert!(decode(&body).is_err());
     }
 
     #[test]

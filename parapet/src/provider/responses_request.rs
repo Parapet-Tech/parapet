@@ -705,6 +705,39 @@ mod tests {
     }
 
     #[test]
+    fn mixed_function_and_custom_tools_are_prepared_and_scanned() {
+        let mut tools: Vec<Value> = (0..9)
+            .map(|i| {
+                json!({"type": "function", "name": format!("lookup_{i}"),
+            "parameters": {"type": "object", "properties": {}}})
+            })
+            .collect();
+        tools.extend([
+            json!({"type": "custom", "name": "edit_snippet", "description": "Edit a source snippet.",
+                "format": {"type": "grammar", "syntax": "lark", "definition": "start: /[a-z]+/"}}),
+            json!({"type": "custom", "name": "run_task", "description": "Run a bounded task.", "format": {"type": "text"}}),
+        ]);
+        let request = json!({"model": "fixture", "stream": true, "tools": tools,
+            "input": [{"role": "developer", "content": "You help with source code."},
+                {"role": "user", "content": "Read the source."}]});
+        let prepared = preparer()
+            .prepare(&bytes(&request))
+            .expect("native custom definitions must be accepted");
+        assert_eq!(prepared.messages().len(), 13);
+        assert_eq!(
+            prepared.scan_classes()[9],
+            crate::provider::responses::ScanContentClass::ToolDefinition
+        );
+        for text in ["edit_snippet", "Edit a source snippet.", "start: /[a-z]+/"] {
+            assert!(prepared.messages()[9].content.contains(text));
+        }
+        assert!(prepared.messages()[10].content.contains("run_task"));
+        let mut expected = request;
+        expected["stream_options"] = json!({"include_obfuscation": false});
+        assert_eq!(upstream(&prepared), expected);
+    }
+
+    #[test]
     fn canonical_body_preserves_opaque_and_semantics_while_scan_view_excludes_it() {
         let req = json!({
             "model": "gpt-5",

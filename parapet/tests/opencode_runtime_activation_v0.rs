@@ -1023,6 +1023,7 @@ mod in_process {
             signal_extractor: Arc::new(DefaultSignalExtractor::new()),
             verdict_combiner: Arc::new(DefaultVerdictCombiner::new()),
             emit_l1_signals: false,
+            l1_passage_gate: None,
         }))
     }
 

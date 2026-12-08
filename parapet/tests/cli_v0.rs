@@ -6672,6 +6672,7 @@ mod rev9_r4 {
                 "pub mod sensor;",
                 "pub mod session;",
                 "pub mod signal;",
+                "pub mod signal_log;",
                 "pub(crate) mod stream;",
                 "pub mod trust;",
             ]

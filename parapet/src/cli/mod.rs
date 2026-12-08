@@ -1368,6 +1368,10 @@ fn run_engine_cmd(args: RunArgs, json_mode: bool) -> i32 {
                     );
                 }
             };
+        let refusals = std::sync::Arc::new(
+            crate::engine::stream_refusal::QueuedRefusalSink::spawn(std::io::stderr()),
+        );
+        let client = client.with_refusal_sink(refusals.clone());
         let has_cap = root_cap.is_some();
         // Capture the engine-generated identity before the capability moves into the control plane.
         let run_id = root_cap.as_ref().map(|cap| cap.run_id().clone());
@@ -1460,6 +1464,9 @@ fn run_engine_cmd(args: RunArgs, json_mode: bool) -> i32 {
                 let _ = shutdown_rx.changed().await;
             })
             .await;
+
+        // Best effort: a stuck stderr must not hold up exit.
+        let _ = refusals.drain(std::time::Duration::from_millis(500));
 
         remove_owned_transient_files(&args.state_dir);
 
