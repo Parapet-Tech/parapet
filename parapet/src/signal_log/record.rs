@@ -4,10 +4,27 @@
 //! `signal_record.v1`: one inbound record per request plus one linked
 //! completion record per response body.
 //!
-//! Records hold scores, decisions and content-free message metadata. Message
-//! text is never in a record; with `capture_bodies` the exact decoded request
-//! body is stored beside the records under a keyed name (`body_ref`) so the
-//! request can be replayed.
+//! Records hold scores, decisions and per-message metadata. Message text is
+//! never in a record; with `capture_bodies` the decoded request body is
+//! stored beside the records under a keyed name (`body_ref`) so the request
+//! can be replayed. Email addresses in the stored copy are masked first
+//! (`body_redactions` counts them); a masked record replays the masked copy
+//! and is reported not comparable.
+//!
+//! Each message also carries `content_ref`, written even when bodies are not
+//! captured: HMAC-SHA256 of the message text under a subkey derived from the
+//! directory's key, so reports can count distinct flagged content. It is
+//! pseudonymous, not content-free. Anyone holding the directory, records and
+//! key, can test a guessed text and link equal messages across records and
+//! restarts; a record copied without the key cannot be tested. Refs from
+//! different directories (different keys) are not comparable.
+//!
+//! There is no in-place key rotation. The key also names and verifies
+//! captured bodies, a running sink keeps the key it loaded, and records carry
+//! no key epoch. Deleting the key file therefore does nothing until restart
+//! and then makes every retained body unreplayable and mixes refs from two
+//! keys in one directory. To rotate, point the signal log at a new directory
+//! and keep or delete the old directory as a whole.
 
 use serde::{Deserialize, Serialize};
 
@@ -79,6 +96,11 @@ pub struct MessageMeta {
     pub trust: String,
     pub chars: usize,
     pub scan_class: String,
+    /// Keyed fingerprint of the message text as decoded, before L0. Equal
+    /// within one log directory for equal text. Report-only: replay does
+    /// not compare it. `None` in older records and when the sink has no key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -89,7 +111,14 @@ pub struct L1Record {
     /// An enforceable (non tool-definition) message breached the threshold,
     /// before any passage gate.
     pub would_block: bool,
+    /// The first enforceable breach, which drives the decision.
     pub breach_message_index: Option<usize>,
+    /// Every enforceable breaching message, in message order. Written only
+    /// on the harness path, which scores every message. `None` on the
+    /// ensemble (legacy) path, which stops at its first block and so knows
+    /// only `breach_message_index`, and in records older than this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breach_message_indexes: Option<Vec<usize>>,
     pub breach_score: Option<f64>,
     /// The verdict after the passage gate, if a gate ran.
     pub gate_released: Option<bool>,
@@ -220,6 +249,10 @@ pub struct InboundRecord {
     pub body_bytes: usize,
     /// Keyed name of the captured body, when `capture_bodies` is on.
     pub body_ref: Option<String>,
+    /// Email addresses replaced in the captured body before it was stored
+    /// (see `builder::redact_emails`). The live request is unchanged.
+    #[serde(default)]
+    pub body_redactions: usize,
     /// Capture was on but the body could not be written; `body_ref` is
     /// then absent and the record is not replayable.
     #[serde(default)]

@@ -467,7 +467,7 @@ pub(super) fn decode_tool_definition(
 /// Deterministic depth-first text projection. `serde_json::Map` iteration is
 /// sorted in this build, so object traversal is stable. Parapet adds only line
 /// separators: it does not quote or wrap caller-provided strings.
-fn project_json_text(value: &Value, out: &mut Vec<String>) {
+pub(crate) fn project_json_text(value: &Value, out: &mut Vec<String>) {
     match value {
         Value::Object(fields) => {
             for (key, value) in fields {

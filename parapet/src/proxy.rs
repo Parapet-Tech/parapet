@@ -34,6 +34,9 @@ use std::sync::Arc;
 pub enum Provider {
     OpenAi,
     Anthropic,
+    /// Google Gemini `generateContent` and Interactions
+    /// (`crate::provider::gemini`). The dialect is selected by path.
+    Gemini,
 }
 
 /// Inbound request data forwarded to the upstream client.
@@ -132,6 +135,9 @@ pub enum PathClass {
     Supported(Provider),
     /// Exact route of a recognized wire format whose forwarding is disabled.
     Staged(StagedRoute),
+    /// A scannable Gemini generation path. Never bound by required-profile
+    /// admission.
+    Gemini(crate::provider::gemini::GeminiWire),
     KnownUnsupported,
     NonCanonical,
     Unknown,
@@ -245,6 +251,15 @@ pub fn classify_path(path: &str) -> PathClass {
     if let Some(route) = StagedRoute::for_exact_path(path) {
         return PathClass::Staged(route);
     }
+    if let Some(wire) = crate::provider::gemini::GeminiWire::for_path(path) {
+        return PathClass::Gemini(wire);
+    }
+    // Every other Gemini API path (countTokens, cachedContents, files,
+    // interaction GET/cancel/delete, ...) is refused rather than forwarded
+    // unscanned.
+    if crate::provider::gemini::GeminiWire::is_gemini_namespace(path) {
+        return PathClass::KnownUnsupported;
+    }
     if is_known_unsupported_path(path) {
         return PathClass::KnownUnsupported;
     }
@@ -292,7 +307,7 @@ fn path_refusal_response(
         "request path refused"
     );
     let message = format!(
-        "Parapet does not inspect {safe_path}. Supported: POST /v1/chat/completions, POST /openai/v1/chat/completions, POST /v1/messages. See docs/litellm.md and README.md."
+        "Parapet does not inspect {safe_path}. Supported: POST /v1/chat/completions, POST /openai/v1/chat/completions, POST /v1/messages, POST /v1/responses, POST /{{version}}/models/{{model}}:generateContent, POST /{{version}}/models/{{model}}:streamGenerateContent?alt=sse, POST /v1beta/interactions. See docs/litellm.md and README.md."
     );
     let payload = serde_json::json!({
         "error": {
@@ -324,7 +339,7 @@ fn method_not_allowed_response(path: &str, method: &Method) -> Response<Body> {
         "request method refused"
     );
     let message = format!(
-        "Method {method} is not allowed on {safe_path}. Supported: POST /v1/chat/completions, POST /openai/v1/chat/completions, POST /v1/messages."
+        "Method {method} is not allowed on {safe_path}. Supported: POST /v1/chat/completions, POST /openai/v1/chat/completions, POST /v1/messages, POST /v1/responses, POST /{{version}}/models/{{model}}:generateContent, POST /{{version}}/models/{{model}}:streamGenerateContent?alt=sse, POST /v1beta/interactions."
     );
     let payload = serde_json::json!({
         "error": {
@@ -404,6 +419,8 @@ impl Provider {
         match self {
             Self::OpenAi => "/v1/chat/completions",
             Self::Anthropic => "/v1/messages",
+            // Never matches: required-profile admission does not bind Gemini.
+            Self::Gemini => "",
         }
     }
 
@@ -412,6 +429,7 @@ impl Provider {
         match self {
             Self::OpenAi => ProviderType::OpenAi,
             Self::Anthropic => ProviderType::Anthropic,
+            Self::Gemini => ProviderType::Gemini,
         }
     }
 
@@ -914,6 +932,17 @@ pub async fn proxy_handler(
             // strict request/output path; streaming uses the activated
             // full-buffer executor. RequiredOpenCode was refused above.
             Provider::OpenAi
+        }
+        PathClass::Gemini(_) => {
+            if state.admission.mode() == ProfileMode::RequiredOpenCode {
+                return carrier_rejection_response(
+                    &state.admission.fail(VerificationOutcome::SchemaMismatch),
+                );
+            }
+            if method != Method::POST {
+                return method_not_allowed_response(path, &method);
+            }
+            Provider::Gemini
         }
         PathClass::KnownUnsupported => {
             if state.admission.mode() == ProfileMode::RequiredOpenCode {

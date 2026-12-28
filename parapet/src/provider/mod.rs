@@ -18,6 +18,7 @@
 
 use crate::message::{Message, Role, ToolCall, TrustLevel};
 
+pub mod gemini;
 pub mod responses;
 mod responses_labels;
 pub mod responses_output;
@@ -63,6 +64,8 @@ pub enum ProviderError {
 pub enum ProviderType {
     OpenAi,
     Anthropic,
+    /// Google Gemini (`generateContent` and Interactions).
+    Gemini,
 }
 
 /// Adapter that converts between provider-specific JSON and internal Message types.
@@ -609,11 +612,27 @@ impl ProviderAdapter for AnthropicAdapter {
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| ProviderError::MissingField("messages[].role".to_string()))?;
 
-            let role = Self::parse_role(role_str)?;
-
             let content_val = msg_val
                 .get("content")
                 .ok_or_else(|| ProviderError::MissingField("messages[].content".to_string()))?;
+
+            // A `system` turn inside `messages[]` (Claude Code's per-turn
+            // control) carries harness text only: the same closed text-block
+            // shape as top-level `system`, never tool_use or tool_result.
+            // Trust then follows the `system` role like any system message.
+            if role_str == "system" {
+                if content_val.is_null() {
+                    return Err(ProviderError::InvalidFormat(
+                        "messages[].content of a system turn must be a string or text blocks"
+                            .to_string(),
+                    ));
+                }
+                let text = Self::parse_system_content(content_val)?;
+                result.push(Message::new(Role::System, text));
+                continue;
+            }
+
+            let role = Self::parse_role(role_str)?;
 
             let (text_content, tool_calls, tool_results) = Self::parse_content(content_val)?;
 
@@ -700,6 +719,7 @@ pub fn adapter_for(provider: ProviderType) -> Box<dyn ProviderAdapter> {
     match provider {
         ProviderType::OpenAi => Box::new(OpenAiAdapter::new()),
         ProviderType::Anthropic => Box::new(AnthropicAdapter::new()),
+        ProviderType::Gemini => Box::new(gemini::GeminiAdapter),
     }
 }
 
@@ -1380,6 +1400,54 @@ mod tests {
     // ---------------------------------------------------------------
     // Additional: OpenAI invalid role
     // ---------------------------------------------------------------
+
+    /// Stock Claude Code sends a `system` turn inside `messages[]` (with
+    /// `cache_control`) alongside top-level `system`.
+    #[test]
+    fn anthropic_system_turn_in_messages_parsed_as_system() {
+        let body = json!({
+            "system": [{"type": "text", "text": "top", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "system", "content": [
+                    {"type": "text", "text": "per-turn ", "cache_control": {"type": "ephemeral"}},
+                    {"type": "text", "text": "control"}
+                ]},
+                {"role": "system", "content": "plain"}
+            ]
+        });
+        let msgs = AnthropicAdapter::new()
+            .parse_request(body.to_string().as_bytes())
+            .unwrap();
+        let got: Vec<(Role, &str)> = msgs.iter().map(|m| (m.role.clone(), m.content.as_str())).collect();
+        assert_eq!(
+            got,
+            vec![
+                (Role::System, "top"),
+                (Role::User, "hi"),
+                (Role::System, "per-turn control"),
+                (Role::System, "plain"),
+            ]
+        );
+    }
+
+    /// A `system` turn never carries tool blocks or unknown fields.
+    #[test]
+    fn anthropic_system_turn_rejects_non_text_content() {
+        for content in [
+            json!([{"type": "tool_result", "tool_use_id": "t1", "content": "x"}]),
+            json!([{"type": "tool_use", "id": "t1", "name": "bash", "input": {}}]),
+            json!([{"type": "text", "text": "x", "extra": 1}]),
+            json!(null),
+            json!(7),
+        ] {
+            let body = json!({"messages": [{"role": "system", "content": content}]});
+            assert!(
+                AnthropicAdapter::new().parse_request(body.to_string().as_bytes()).is_err(),
+                "{content}"
+            );
+        }
+    }
 
     #[test]
     fn openai_invalid_role_returns_error() {

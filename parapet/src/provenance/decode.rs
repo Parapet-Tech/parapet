@@ -10,8 +10,8 @@
 //! (including `cache_control`). Duplicate JSON object keys anywhere in the
 //! request body (including nested objects, `system[]` blocks, `cache_control`,
 //! and tool arguments) are rejected before adapter decoding. System-slot
-//! metadata marks only `role=system` messages for OpenAI and only the top-level
-//! `system` message for Anthropic.
+//! metadata marks every system-role message: OpenAI `role=system` messages,
+//! and Anthropic top-level `system` plus `system` turns in `messages[]`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -46,16 +46,15 @@ impl MessageContentDecoder for ProviderContentDecoder {
             return None;
         }
         let messages = self.adapter.parse_request(body).ok()?;
-        let provider = self.adapter.provider_type();
         Some(
             messages
                 .into_iter()
-                .enumerate()
-                .map(|(i, m)| {
-                    let is_system_slot = match provider {
-                        ProviderType::OpenAi => m.role == Role::System,
-                        ProviderType::Anthropic => i == 0 && m.role == Role::System,
-                    };
+                .map(|m| {
+                    // Every system-role message is a system slot, for each
+                    // provider: Anthropic's top-level `system` and its
+                    // `system` turns in `messages[]` come from the client
+                    // harness like OpenAI system messages do.
+                    let is_system_slot = m.role == Role::System;
                     DecodedMessage {
                         content: m.content,
                         is_system_slot,

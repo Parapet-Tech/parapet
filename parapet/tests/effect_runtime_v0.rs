@@ -519,6 +519,8 @@ fn request(provider: ProxyProvider, stream: bool, request_id: Option<&str>) -> P
             json!({"model": "fixture-model", "stream": stream, "max_tokens": 64,
             "messages": [{"role": "user", "content": "please write the file"}]})
         }
+        ProxyProvider::Gemini => json!({"contents": [{"role": "user",
+            "parts": [{"text": "please write the file"}]}]}),
     };
     let mut headers = HeaderMap::new();
     headers.insert("content-type", HeaderValue::from_static("application/json"));
@@ -528,6 +530,8 @@ fn request(provider: ProxyProvider, stream: bool, request_id: Option<&str>) -> P
     let path = match provider {
         ProxyProvider::OpenAi => "/v1/chat/completions",
         ProxyProvider::Anthropic => "/v1/messages",
+        ProxyProvider::Gemini if stream => "/v1beta/models/m:streamGenerateContent?alt=sse",
+        ProxyProvider::Gemini => "/v1beta/models/m:generateContent",
     };
     ProxyRequest {
         method: Method::POST,

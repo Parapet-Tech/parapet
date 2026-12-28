@@ -100,6 +100,7 @@ pub(crate) fn messages_meta(
                 .get(index)
                 .map(lower_debug)
                 .unwrap_or_else(|| "conversation".into()),
+            content_ref: None,
         })
         .collect()
 }

@@ -992,6 +992,7 @@ mod in_process {
             match provider {
                 Provider::OpenAi => "http://openai.invalid".to_string(),
                 Provider::Anthropic => "http://anthropic.invalid".to_string(),
+                Provider::Gemini => "http://gemini.invalid".to_string(),
             }
         }
     }

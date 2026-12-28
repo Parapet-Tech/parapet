@@ -1634,20 +1634,44 @@ mod w4b_control_wire {
         issued_at_ms: u64,
         expires_at_ms: u64,
     ) -> (Vec<u8>, Vec<u8>, String) {
+        sign_chat_for_session_at_with(
+            session_id,
+            key,
+            sequence,
+            issued_at_ms,
+            expires_at_ms,
+            false,
+        )
+    }
+
+    /// `tool_tail` appends an OpenAI `tool` message, a shape that cannot
+    /// decode as Anthropic (system + user alone now can).
+    fn sign_chat_for_session_at_with(
+        session_id: &str,
+        key: &SessionKey,
+        sequence: u64,
+        issued_at_ms: u64,
+        expires_at_ms: u64,
+        tool_tail: bool,
+    ) -> (Vec<u8>, Vec<u8>, String) {
         let sys_content = format!("{CANARY_VENDOR}{CANARY_REPO}");
+        let mut messages = vec![
+            json!({"role": "system", "content": sys_content}),
+            json!({"role": "user", "content": CANARY_USER}),
+        ];
+        if tool_tail {
+            messages.push(json!({"role": "tool", "tool_call_id": "call_1", "content": "ok"}));
+        }
         let body = serde_json::to_vec(&json!({
             "model": "gpt-4o-mini",
-            "messages": [
-                {"role": "system", "content": sys_content},
-                {"role": "user", "content": CANARY_USER}
-            ]
+            "messages": messages
         }))
         .unwrap();
 
         let v_len = CANARY_VENDOR.len();
         let s_len = sys_content.len();
         let u_len = CANARY_USER.len();
-        let source_map = SourceMap {
+        let mut source_map = SourceMap {
             segments: vec![
                 Segment {
                     message_index: 0,
@@ -1672,6 +1696,15 @@ mod w4b_control_wire {
                 },
             ],
         };
+        if tool_tail {
+            source_map.segments.push(Segment {
+                message_index: 2,
+                start: 0,
+                end: 2,
+                source: Source::ToolResult,
+                sha256: Sha256Digest::of(b"ok"),
+            });
+        }
 
         let mut env = CarrierEnvelope {
             schema_version: SCHEMA_VERSION_V1,
@@ -2777,8 +2810,14 @@ mod w4b_control_wire {
             NOW_MS - 1_000,
             NOW_MS + 10_000,
         );
-        let (oai_body_s1, oai_env_s1, oai_tag_s1_hex) =
-            sign_chat_for_session_at(&session_id_1, &key1, 1, NOW_MS - 1_000, NOW_MS + 10_000);
+        let (oai_body_s1, oai_env_s1, oai_tag_s1_hex) = sign_chat_for_session_at_with(
+            &session_id_1,
+            &key1,
+            1,
+            NOW_MS - 1_000,
+            NOW_MS + 10_000,
+            true,
+        );
 
         for wrong_path in [
             "/v1/chat/completions",
@@ -3072,12 +3111,13 @@ mod w4b_control_wire {
         assert_eq!(seam_resp_anth.status(), StatusCode::OK);
         assert_eq!(seam_next_stage.call_count(), 1);
 
-        let (seam_oai_body, seam_oai_env, seam_oai_tag_hex) = sign_chat_for_session_at(
+        let (seam_oai_body, seam_oai_env, seam_oai_tag_hex) = sign_chat_for_session_at_with(
             &seam_grant_1.session_id,
             &seam_grant_1.key,
             1,
             NOW_MS - 1_000,
             NOW_MS + 10_000,
+            true,
         );
         let seam_req_oai = Request::builder()
             .method(Method::POST)

@@ -118,7 +118,7 @@
       }
     },
     "signal_log": {
-      "description": "Opt-in inbound-shadow signal logging configuration. Writes signal_record.v1 JSONL records to a local owner-only directory; omit to disable. WARNING: enabling capture_bodies persists exact decoded request bodies (including message text) on disk for replay.",
+      "description": "Opt-in inbound-shadow logging writes signal_record.v1 JSONL records to a local owner-only directory. Omit to disable. Enabling capture_bodies persists sensitive request content on disk with matching email addresses masked.",
       "$ref": "#/$defs/signalLogConfig"
     }
   },
@@ -315,7 +315,7 @@
       }
     },
     "signalLogConfig": {
-      "description": "Opt-in inbound-shadow signal logging configuration (signal_record.v1). WARNING: enabling capture_bodies persists exact decoded request bodies (including message text) on disk for replay.",
+      "description": "Opt-in inbound-shadow signal logging (signal_record.v1). Keyed message references can link repeated content within a log directory. Enabling capture_bodies persists request content on disk with matching email addresses masked.",
       "type": "object",
       "required": ["dir"],
       "additionalProperties": false,
@@ -327,7 +327,7 @@
           "pattern": "^(/|[A-Za-z]:[/\\\\]|\\\\\\\\)"
         },
         "capture_bodies": {
-          "description": "Store each exact decoded request body (including message text) on disk for replay. WARNING: persists exact request content on disk; default false, enable only for operator-selected runs.",
+          "description": "Enabling this option persists sensitive request content, including message text, on disk. The stored copy masks matching email addresses. Replay marks masked copies as non-comparable. Enable only for selected runs.",
           "type": "boolean",
           "default": false
         },

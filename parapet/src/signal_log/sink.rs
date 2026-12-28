@@ -29,6 +29,26 @@ pub trait SignalRecordSink: Send + Sync {
     fn submit(&self, record: SignalRecord, body: Option<Bytes>) -> bool;
     /// Keyed name for a captured body, or `None` when bodies are not captured.
     fn body_ref(&self, body: &[u8]) -> Option<String>;
+    /// Keyed fingerprint of one message's text, recorded whether or not
+    /// bodies are captured. `None` when the sink has no key.
+    fn content_ref(&self, _content: &[u8]) -> Option<String> {
+        None
+    }
+}
+
+/// Label for deriving the content-ref subkey from the directory key.
+const CONTENT_KEY_LABEL: &[u8] = b"parapet signal_log content_ref key v1\0";
+
+/// Subkey for message fingerprints: `SHA-256(label || key)`. Deliberately
+/// not `HMAC(key, label)`: `body_ref` exposes `HMAC(key, x)` for any caller
+/// chosen body `x`, so an HMAC-derived subkey (or a prefix-tagged message
+/// under the same key) could be obtained or matched through a crafted body.
+fn content_key(key: &[u8; 32]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(CONTENT_KEY_LABEL)
+        .chain_update(key)
+        .finalize()
+        .into()
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +114,8 @@ pub struct FileSignalSink {
     tx: Mutex<Option<mpsc::SyncSender<Msg>>>,
     done: Mutex<Option<mpsc::Receiver<()>>>,
     key: [u8; 32],
+    /// Derived from `key`; used only for `content_ref`.
+    content_key: [u8; 32],
     capture_bodies: bool,
     stats: Arc<SinkStats>,
 }
@@ -153,7 +175,8 @@ impl FileSignalSink {
             tracing::warn!(
                 dir = %settings.dir.display(),
                 capture_bodies = settings.capture_bodies,
-                "signal log enabled: detector scores are written to disk{}",
+                "signal log enabled: detector scores and keyed per-message content \
+                 fingerprints are written to disk{}",
                 if settings.capture_bodies {
                     "; request bodies (message text) are stored on disk"
                 } else {
@@ -163,6 +186,7 @@ impl FileSignalSink {
             Ok(Self {
                 tx: Mutex::new(Some(tx)),
                 done: Mutex::new(Some(done_rx)),
+                content_key: content_key(&key),
                 key,
                 capture_bodies: settings.capture_bodies,
                 stats,
@@ -201,6 +225,10 @@ impl SignalRecordSink for FileSignalSink {
 
     fn body_ref(&self, body: &[u8]) -> Option<String> {
         self.capture_bodies.then(|| hex(&hmac_sha256(&self.key, body)))
+    }
+
+    fn content_ref(&self, content: &[u8]) -> Option<String> {
+        Some(hex(&hmac_sha256(&self.content_key, content)))
     }
 }
 
@@ -697,6 +725,48 @@ mod tests {
         }
         let bodies: Vec<_> = std::fs::read_dir(dir.join(BODIES_DIR)).unwrap().collect();
         assert_eq!(bodies.len(), 1);
+    }
+
+    #[test]
+    fn content_refs_are_keyed_stable_and_domain_separated() {
+        let (_tmp, dir) = scratch();
+        let mut st = settings(&dir);
+        st.capture_bodies = false;
+        let (a, c) = {
+            let sink = FileSignalSink::start(st.clone()).unwrap();
+            let a = sink.content_ref(b"same tool output").unwrap();
+            assert_eq!(a.len(), 64);
+            assert_eq!(sink.content_ref(b"same tool output").as_ref(), Some(&a));
+            assert_ne!(sink.content_ref(b"other tool output").as_ref(), Some(&a));
+            assert_ne!(
+                a,
+                hex(&Sha256::digest(b"same tool output")),
+                "keyed, not plain sha256"
+            );
+            // Recorded even when bodies are not captured.
+            assert_eq!(sink.body_ref(b"same tool output"), None);
+            drop(sink);
+            let mut cap = st.clone();
+            cap.capture_bodies = true;
+            let sink = FileSignalSink::start(cap).unwrap();
+            let body = sink.body_ref(b"same tool output").unwrap();
+            assert_ne!(body, a, "body refs and content refs of equal bytes differ");
+            // No crafted body can reproduce a content ref (old prefix scheme)
+            // or the subkey itself (HMAC-derived scheme).
+            let ck = content_key(&sink.key);
+            assert_ne!(sink.body_ref(b"message\0same tool output").unwrap(), a);
+            assert_ne!(sink.body_ref(CONTENT_KEY_LABEL).unwrap(), hex(&ck));
+            assert_eq!(a, hex(&hmac_sha256(&ck, b"same tool output")));
+            (a, sink.content_ref(b"same tool output").unwrap())
+        };
+        assert_eq!(a, c, "same key across restarts");
+        let (_tmp2, other) = scratch();
+        let sink = FileSignalSink::start(settings(&other)).unwrap();
+        assert_ne!(
+            sink.content_ref(b"same tool output").unwrap(),
+            a,
+            "other dir, other key"
+        );
     }
 
     #[test]

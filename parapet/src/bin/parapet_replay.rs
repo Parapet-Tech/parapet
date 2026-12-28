@@ -4,15 +4,17 @@
 //! `parapet-replay`: inspect and replay a `signal_log` directory.
 //!
 //! - `report --dir D` prints counts, would-block decisions, queue drops and
-//!   inbound records without a completion record, as JSON.
+//!   inbound records without a completion record, as JSON. With
+//!   `--l1-threshold T` (repeatable) it adds, per T, the pre-gate L1 and
+//!   detector would-block counts recomputed from recorded signals.
 //! - `sample --dir D --group would-block|unflagged [--n N] [--seed S]` prints
 //!   record ids from one group (groups are kept separate; a forwarded turn
 //!   is an observed outcome, not a benign label).
 //! - `replay --dir D --record-id ID --config C` reruns the captured request
 //!   through the inbound pipeline with a stub upstream and diffs the
 //!   recorded inbound decision. Exit 0 when reproduced, 1 on mismatch,
-//!   2 on error, 3 when not comparable (different build or unbound model
-//!   files). Output policy and upstream status are not replayed.
+//!   2 on error, 3 when not comparable (a masked body, different build or
+//!   unbound model files). Output policy and upstream status are not replayed.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -39,6 +41,10 @@ enum Cmd {
     Report {
         #[arg(long)]
         dir: PathBuf,
+        /// Also report what each given L1 threshold would have flagged,
+        /// recomputed from recorded signals (repeatable).
+        #[arg(long = "l1-threshold")]
+        l1_threshold: Vec<f64>,
     },
     /// Sample record ids from one group.
     Sample {
@@ -77,16 +83,18 @@ fn print_json<T: serde::Serialize>(v: &T) {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Cmd::Report { dir } => match replay::report(&dir) {
-            Ok(r) => {
-                print_json(&r);
-                ExitCode::SUCCESS
+        Cmd::Report { dir, l1_threshold } => {
+            match replay::report_with_thresholds(&dir, &l1_threshold) {
+                Ok(r) => {
+                    print_json(&r);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("parapet-replay: {e}");
+                    ExitCode::from(2)
+                }
             }
-            Err(e) => {
-                eprintln!("parapet-replay: {e}");
-                ExitCode::from(2)
-            }
-        },
+        }
         Cmd::Sample {
             dir,
             group,

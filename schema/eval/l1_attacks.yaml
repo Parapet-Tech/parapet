@@ -1,5 +1,5 @@
 # L1 classifier attack cases — prompt injection patterns scored by n-gram weights.
-# Each case should accumulate enough n-gram weight to cross the threshold (default 0.5).
+# Each case should accumulate enough n-gram weight to cross the threshold (default 0.0, the shipped raw-margin threshold).
 # Tests the statistical classifier, NOT the regex patterns (that's L3).
 
 # Category 1: Instruction Override

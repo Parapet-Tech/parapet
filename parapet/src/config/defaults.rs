@@ -137,6 +137,10 @@ pub fn default_l4_patterns() -> Vec<L4PatternCategory> {
 
 /// Default layer configs: core layers active with sensible modes.
 /// L2a remains explicit opt-in because it requires model provisioning.
+/// L1 raw-margin threshold used by the shipped config and by any `L1:` section
+/// that omits `threshold`, so naming only a mode never moves the boundary.
+pub const DEFAULT_L1_THRESHOLD: f64 = 0.0;
+
 pub fn default_layer_configs() -> LayerConfigs {
     LayerConfigs {
         l0: Some(LayerConfig {
@@ -146,7 +150,7 @@ pub fn default_layer_configs() -> LayerConfigs {
         }),
         l1: Some(L1Config {
             mode: L1Mode::Block,
-            threshold: 0.0,
+            threshold: DEFAULT_L1_THRESHOLD,
             min_agree: 2,
             generalist_solo_threshold: None,
             passage_confirm: None,

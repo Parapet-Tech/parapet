@@ -42,6 +42,7 @@ use crate::provider::responses::{OpenAiResponsesDecoder, ScanContentClass};
 use crate::provider::responses_request::{StreamRequestPreparer, UpstreamAcceptEncoding};
 #[cfg(test)]
 use crate::provider::responses::RequestDecoder;
+use crate::provider::gemini::GeminiWire;
 use crate::provider::{adapter_for, ProviderAdapter, ProviderType};
 use crate::proxy::{Provider, ProxyError, ProxyRequest, ProxyResponse, UpstreamClient};
 use crate::routing::{
@@ -104,6 +105,10 @@ struct RequestContext {
 /// but the engine must not blindly trust headers from arbitrary clients (curl,
 /// other SDKs). An unrecognized host would cause the engine to forward the
 /// request — including auth headers — to an attacker-controlled server.
+/// The only upstream host a Gemini wire request may reach.
+pub const GEMINI_HOST: &str = "generativelanguage.googleapis.com";
+const GEMINI_DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
+
 pub const KNOWN_LLM_HOSTS: &[&str] = &[
     "api.openai.com",
     "api.anthropic.com",
@@ -521,6 +526,9 @@ fn receipt_provider(provider: Provider) -> crate::receipt::Provider {
     match provider {
         Provider::OpenAi => crate::receipt::Provider::Openai,
         Provider::Anthropic => crate::receipt::Provider::Anthropic,
+        // Gemini requests never capture a receipt (refused with an effect
+        // runtime, no capture otherwise), so no receipt names this provider.
+        Provider::Gemini => unreachable!("Gemini requests never capture a receipt"),
     }
 }
 
@@ -877,7 +885,37 @@ impl EngineUpstreamClient {
         let adapter = self.deps.registry.adapter_for(provider);
         let responses_wire = provider == Provider::OpenAi
             && matches!(request.uri.path(), "/v1/responses" | "/responses");
-        let stream = is_streaming_request(&request.headers, &request.body);
+        let gemini_wire = if provider == Provider::Gemini {
+            match GeminiWire::for_path(request.uri.path()) {
+                Some(wire) => Some(wire),
+                None => {
+                    let body = adapter.serialize_error("unsupported Gemini path", 404);
+                    return Ok(ProxyResponse::from_bytes(StatusCode::NOT_FOUND, body));
+                }
+            }
+        } else {
+            None
+        };
+        let stream = match gemini_wire {
+            // generateContent streams only by method, and only with SSE
+            // framing; Interactions streams by its body flag.
+            Some(GeminiWire::StreamGenerateContent) => {
+                if !query_has_alt_sse(request.uri.query()) {
+                    let body = adapter.serialize_error(
+                        "streamGenerateContent requires alt=sse through Parapet",
+                        400,
+                    );
+                    return Ok(ProxyResponse::from_bytes(StatusCode::BAD_REQUEST, body));
+                }
+                true
+            }
+            Some(GeminiWire::GenerateContent) => false,
+            Some(GeminiWire::Interactions) => serde_json::from_slice::<serde_json::Value>(&request.body)
+                .ok()
+                .and_then(|v| v.get("stream").and_then(|s| s.as_bool()))
+                .unwrap_or(false),
+            None => is_streaming_request(&request.headers, &request.body),
+        };
         // Ordinary-basis Responses streams take the strict preparer and the
         // shared full-buffer executor. A verified carrier never binds a
         // Responses route; that basis keeps its fixed 501 below.
@@ -892,6 +930,7 @@ impl EngineUpstreamClient {
             provider_str: match provider {
                 Provider::OpenAi => "openai",
                 Provider::Anthropic => "anthropic",
+                Provider::Gemini => "gemini",
             },
             model,
         };
@@ -921,6 +960,21 @@ impl EngineUpstreamClient {
                 "responses_effect_runtime_unsupported",
                 "Responses requests are unavailable with the effect runtime",
             ));
+        }
+
+        // Gemini has no receipt adapter: refuse it under an effect runtime
+        // binding instead of running it without effect coverage.
+        #[cfg(not(windows))]
+        if gemini_wire.is_some()
+            && self.envelope.as_ref().is_some_and(|envelope| {
+                envelope.executor_bound() || envelope.fixed_run_id().is_some()
+            })
+        {
+            let body = adapter.serialize_error(
+                "Gemini requests are unavailable with the effect runtime",
+                400,
+            );
+            return Ok(ProxyResponse::from_bytes(StatusCode::BAD_REQUEST, body));
         }
 
         // 0.5) C2.2 one-shot effect run: streaming never consumes it, and only
@@ -978,6 +1032,25 @@ impl EngineUpstreamClient {
                 .decode_request_with_classes(&request.body)
                 .map(|decoded| (decoded.messages, decoded.scan_classes))
                 .map_err(|_| ())
+        } else if let Some(wire) = gemini_wire {
+            match crate::provider::gemini::decode_request(wire, &request.body) {
+                Ok(decoded) => Ok((decoded.messages, decoded.scan_classes)),
+                Err(err) => {
+                    // Decoder reasons name fields and indices only, never
+                    // request content, so they are safe to return.
+                    if let Some(t) = projected_tracker.as_deref_mut() {
+                        t.pre_scan_error = true;
+                    }
+                    tracing::info!(
+                        request_id = %ctx.request_id,
+                        provider = ctx.provider_str,
+                        reason = %err,
+                        "Gemini request refused by decoder"
+                    );
+                    let body = adapter.serialize_error(&format!("Parapet: {err}"), 400);
+                    return Ok(ProxyResponse::from_bytes(StatusCode::BAD_REQUEST, body));
+                }
+            }
         } else {
             adapter
                 .parse_request(&request.body)
@@ -1008,7 +1081,7 @@ impl EngineUpstreamClient {
 
         // 1.5) Parse trust header spans from SDK (X-Guard-Trust). A verified
         // carrier is the only provenance source on the projected basis.
-        if matches!(basis, InboundBasis::WholeMessage) && !responses_wire {
+        if matches!(basis, InboundBasis::WholeMessage) && !responses_wire && gemini_wire.is_none() {
             parse_trust_header(&request.headers, &request.body, &mut messages);
         }
 
@@ -1026,7 +1099,10 @@ impl EngineUpstreamClient {
         }
         if let Some(r) = record.as_deref_mut() {
             r.stage(crate::signal_log::record::Stage::Decoded);
-            r.set_messages(signal_record::messages_meta(&messages, &scan_classes));
+            r.set_messages(
+                signal_record::messages_meta(&messages, &scan_classes),
+                messages.iter().map(|m| m.content.as_str()),
+            );
         }
 
         // 2.5) Opt-in receipt capture before any L0 mutation (contract 50747a52, step 1).
@@ -1036,7 +1112,7 @@ impl EngineUpstreamClient {
         let capture: Option<RequestCaptureV0> = match self
             .envelope
             .as_ref()
-            .filter(|_| !responses_wire)
+            .filter(|_| !responses_wire && gemini_wire.is_none())
         {
             Some(envelope) => {
                 if ctx.model.len() > 256 {
@@ -1202,19 +1278,30 @@ impl EngineUpstreamClient {
                                     *class == ScanContentClass::ToolDefinition
                                 })
                     });
-                    let enforced_breached = dual_result.selections.iter().find(|selected| {
-                        selected.outcome.threshold_breached
-                            && !scan_classes
-                                .get(selected.signal.message_index)
-                                .is_some_and(|class| {
-                                    *class == ScanContentClass::ToolDefinition
-                                })
-                    });
+                    let enforceable_breach =
+                        |selected: &&crate::layers::l1_harness::L1SelectedSignal| {
+                            selected.outcome.threshold_breached
+                                && !scan_classes
+                                    .get(selected.signal.message_index)
+                                    .is_some_and(|class| {
+                                        *class == ScanContentClass::ToolDefinition
+                                    })
+                        };
+                    let enforced_breached =
+                        dual_result.selections.iter().find(enforceable_breach);
                     if let Some(r) = record.as_deref_mut() {
                         let l1 = &mut r.layers_mut().l1;
                         l1.would_block = enforced_breached.is_some();
                         l1.breach_message_index =
                             enforced_breached.map(|b| b.signal.message_index);
+                        l1.breach_message_indexes = Some(
+                            dual_result
+                                .selections
+                                .iter()
+                                .filter(enforceable_breach)
+                                .map(|b| b.signal.message_index)
+                                .collect(),
+                        );
                         l1.breach_score = enforced_breached.map(|b| b.outcome.effective_raw);
                     }
                     if let Some(shadow) = shadow_breached {
@@ -1347,6 +1434,21 @@ impl EngineUpstreamClient {
                     }
 
                     l1_signals_opt = Some(dual_result.signals);
+                }
+                Ok(Err(dual_err)) if l1_config.mode != crate::config::L1Mode::Block => {
+                    // Shadow L1 never refuses: record no result (the L1
+                    // record state stays `no_result`) and forward.
+                    tracing::warn!(
+                        request_id = %ctx.request_id,
+                        contract_hash = %ctx.contract_hash,
+                        provider = ctx.provider_str,
+                        model = %ctx.model,
+                        layer = "L1",
+                        verdict = "shadow_fail_closed",
+                        error = %dual_err,
+                        latency_ms = l1_ms,
+                        "L1 dual-view invariant failure (shadow); not enforced"
+                    );
                 }
                 Ok(Err(dual_err)) => {
                     tracing::warn!(
@@ -2124,7 +2226,10 @@ impl EngineUpstreamClient {
         }
 
         if stream {
-            let mut resp = self.handle_streaming_response_with(provider, upstream, &ctx, capture);
+            let mut resp = match gemini_wire {
+                Some(wire) => self.handle_gemini_streaming_response(wire, upstream, &ctx),
+                None => self.handle_streaming_response_with(provider, upstream, &ctx, capture),
+            };
             attach_evidence_headers(&mut resp.headers, evidence_count, &evidence_categories);
             if self.deps.emit_l1_signals {
                 attach_l1_signal_headers(&mut resp.headers, &l1_signals_opt);
@@ -2162,12 +2267,34 @@ impl EngineUpstreamClient {
         // Strips Content-Encoding/Content-Length from forwarded headers.
         let body_bytes = maybe_decompress(&mut resp_headers, body_bytes)?;
 
+        // A successful Gemini reply must decode strictly before rewrite and
+        // L5a; provider error bodies pass through as for other wires.
+        let gemini_refusal = if provider == Provider::Gemini && upstream.status.is_success() {
+            crate::provider::gemini::check_success_body(&body_bytes).err()
+        } else {
+            None
+        };
         let processed = if responses_wire {
             self.handle_responses_non_streaming_response(
                 upstream.status,
                 resp_headers.get(reqwest::header::RETRY_AFTER),
                 &body_bytes,
             )
+        } else if let Some(reason) = gemini_refusal {
+            tracing::warn!(
+                request_id = %ctx.request_id,
+                provider = ctx.provider_str,
+                reason = %reason,
+                "Gemini reply refused: unverifiable shape"
+            );
+            let adapter = self.deps.registry.adapter_for(provider);
+            ProcessedResponse {
+                status_override: Some(StatusCode::BAD_GATEWAY),
+                body: Bytes::from(
+                    adapter.serialize_error("Parapet could not verify the upstream reply", 502),
+                ),
+                extra_headers: None,
+            }
         } else {
             self.handle_non_streaming_response_with(provider, &body_bytes, &ctx, capture.as_ref())
         };
@@ -2799,6 +2926,9 @@ impl EngineUpstreamClient {
         let classifier: Arc<dyn crate::stream::ChunkClassifier> = match provider {
             Provider::OpenAi => Arc::new(OpenAiChunkClassifier),
             Provider::Anthropic => Arc::new(AnthropicChunkClassifier),
+            // run_pipeline sends every Gemini stream to
+            // handle_gemini_streaming_response.
+            Provider::Gemini => unreachable!("Gemini streams use the event-level processor"),
         };
 
         let stream: Pin<Box<dyn Stream<Item = Bytes> + Send>> = match upstream.body {
@@ -2871,6 +3001,109 @@ impl EngineUpstreamClient {
             status: upstream.status,
             headers: resp_headers,
             body: Body::from_stream(body_stream),
+        }
+    }
+
+    /// Gemini streams (both dialects) through the event-level processor,
+    /// then the shared L5a streaming redaction. Non-2xx upstream responses
+    /// carry no model output and pass through unchanged.
+    fn handle_gemini_streaming_response(
+        &self,
+        wire: GeminiWire,
+        upstream: HttpResponse,
+        ctx: &RequestContext,
+    ) -> ProxyResponse {
+        use crate::stream::gemini::{process_gemini_stream, GeminiStreamState};
+
+        let mut resp_headers = upstream.headers;
+        resp_headers.remove(reqwest::header::CONTENT_LENGTH);
+        resp_headers.remove(reqwest::header::TRANSFER_ENCODING);
+
+        let raw: Pin<Box<dyn Stream<Item = Result<Bytes, String>> + Send>> = match upstream.body {
+            HttpBody::Full(bytes) => Box::pin(futures_util::stream::once(async move { Ok(bytes) })),
+            HttpBody::Stream(s) => Box::pin(s.map(|item| item.map_err(|e| e.to_string()))),
+        };
+
+        if !upstream.status.is_success() {
+            let body = raw.filter_map(|item| async move { item.ok() });
+            return ProxyResponse {
+                status: upstream.status,
+                headers: resp_headers,
+                body: Body::from_stream(body.map(Ok::<Bytes, std::io::Error>)),
+            };
+        }
+
+        let compressed = is_gzip(&resp_headers) || is_deflate(&resp_headers);
+        let ok_sse = !compressed && is_event_stream_response(&resp_headers);
+
+        let (validator, block_mode) = match &self.deps.config.policy.layers.l3_outbound {
+            Some(layer) if layer.mode == "block" => (
+                Arc::new(ConstraintToolCallValidator {
+                    evaluator: self.deps.constraint_evaluator.clone(),
+                    config: self.deps.config.clone(),
+                    request_id: ctx.request_id.clone(),
+                    provider_str: ctx.provider_str,
+                    model: ctx.model.clone(),
+                    contract_hash: ctx.contract_hash.clone(),
+                }) as Arc<dyn ToolCallValidator>,
+                match layer.block_action.as_deref() {
+                    Some("error") => ToolCallBlockMode::Error,
+                    _ => ToolCallBlockMode::Rewrite,
+                },
+            ),
+            _ => (
+                Arc::new(AllowAllToolCalls) as Arc<dyn ToolCallValidator>,
+                ToolCallBlockMode::Error,
+            ),
+        };
+
+        let processed = process_gemini_stream(
+            GeminiStreamState::new(wire, validator, block_mode),
+            raw,
+            ok_sse,
+        );
+        if !ok_sse {
+            resp_headers.remove(reqwest::header::CONTENT_ENCODING);
+            resp_headers.insert(
+                reqwest::header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream"),
+            );
+        }
+
+        // The generic SSE redactor knows only OpenAI/Anthropic deltas and
+        // fails closed on Gemini events; Gemini has its own event-level stage.
+        let redacted = match &self.deps.config.policy.layers.l5a {
+            Some(layer) if layer.mode == "redact" && ok_sse => {
+                let config = &self.deps.config;
+                let canary_chars = config
+                    .policy
+                    .canary_tokens
+                    .iter()
+                    .map(|t| t.chars().count())
+                    .max()
+                    .unwrap_or(0);
+                let window = layer
+                    .window_chars
+                    .unwrap_or_else(|| compute_redaction_window(config))
+                    .max(canary_chars);
+                crate::stream::gemini_l5a::apply_gemini_l5a(
+                    processed,
+                    crate::stream::gemini_l5a::GeminiL5aState::new(
+                        wire,
+                        self.deps.output_scanner.clone(),
+                        config.clone(),
+                        window,
+                    ),
+                    crate::stream::gemini_l5a::L5A_HOLD_IDLE,
+                )
+            }
+            _ => processed,
+        };
+
+        ProxyResponse {
+            status: upstream.status,
+            headers: resp_headers,
+            body: Body::from_stream(redacted.map(Ok::<Bytes, std::io::Error>)),
         }
     }
 
@@ -2969,6 +3202,12 @@ impl EngineUpstreamClient {
                         block_action,
                     ),
                     Provider::Anthropic => apply_l3_outbound_anthropic(
+                        &mut json,
+                        self.deps.constraint_evaluator.as_ref(),
+                        &self.deps.config,
+                        block_action,
+                    ),
+                    Provider::Gemini => apply_l3_outbound_gemini(
                         &mut json,
                         self.deps.constraint_evaluator.as_ref(),
                         &self.deps.config,
@@ -3336,6 +3575,7 @@ impl ProviderRegistry for DefaultProviderRegistry {
         let p = match provider {
             Provider::OpenAi => ProviderType::OpenAi,
             Provider::Anthropic => ProviderType::Anthropic,
+            Provider::Gemini => ProviderType::Gemini,
         };
         adapter_for(p)
     }
@@ -4101,8 +4341,10 @@ struct SelfLoopCheckItem {
 pub struct UpstreamTable {
     openai_base_url: String,
     anthropic_base_url: String,
+    gemini_base_url: String,
     openai_metadata: UpstreamEndpointMetadata,
     anthropic_metadata: UpstreamEndpointMetadata,
+    gemini_metadata: UpstreamEndpointMetadata,
     extra_hosts: Vec<String>,
     host_overrides: std::collections::HashMap<String, String>,
     loopback_entries: Vec<SelfLoopCheckItem>,
@@ -4463,6 +4705,12 @@ impl UpstreamTable {
             );
         }
 
+        let mut gemini_base_url = GEMINI_DEFAULT_BASE_URL.to_string();
+        let mut gemini_metadata = UpstreamEndpointMetadata {
+            sanitized_origin: GEMINI_DEFAULT_BASE_URL.to_string(),
+            mode: UpstreamTransportMode::Https,
+            source: UpstreamSource::Default,
+        };
         for &known_host in KNOWN_LLM_HOSTS {
             if (known_host == "api.openai.com" && cli_openai.is_some())
                 || (known_host == "api.anthropic.com" && cli_anthropic.is_some())
@@ -4495,6 +4743,14 @@ impl UpstreamTable {
                         source: UpstreamSource::Env,
                     };
                 }
+                if known_host == GEMINI_HOST {
+                    gemini_base_url = entry.normalized_url.clone();
+                    gemini_metadata = UpstreamEndpointMetadata {
+                        sanitized_origin: format_sanitized_origin(&entry.parsed_url),
+                        mode: entry.mode,
+                        source: UpstreamSource::Env,
+                    };
+                }
                 host_overrides.insert(known_host.to_string(), entry.normalized_url);
             } else if known_host == "api.openai.com" && openai_explicit {
                 host_overrides.insert("api.openai.com".to_string(), openai_base_url.clone());
@@ -4519,8 +4775,10 @@ impl UpstreamTable {
         Ok(Self {
             openai_base_url,
             anthropic_base_url,
+            gemini_base_url,
             openai_metadata,
             anthropic_metadata,
+            gemini_metadata,
             extra_hosts,
             host_overrides,
             loopback_entries,
@@ -4592,6 +4850,7 @@ impl UpstreamTable {
         match provider {
             Provider::OpenAi => &self.openai_metadata,
             Provider::Anthropic => &self.anthropic_metadata,
+            Provider::Gemini => &self.gemini_metadata,
         }
     }
 
@@ -4614,6 +4873,7 @@ impl UpstreamTable {
         match provider {
             Provider::OpenAi => &self.openai_base_url,
             Provider::Anthropic => &self.anthropic_base_url,
+            Provider::Gemini => &self.gemini_base_url,
         }
     }
 }
@@ -4750,6 +5010,7 @@ impl UpstreamResolver for EnvUpstreamResolver {
             Err(inv) => match provider {
                 Provider::OpenAi => inv.openai_legacy.clone(),
                 Provider::Anthropic => inv.anthropic_legacy.clone(),
+                Provider::Gemini => GEMINI_DEFAULT_BASE_URL.to_string(),
             },
         }
     }
@@ -4841,13 +5102,15 @@ impl HttpSender for ReqwestHttpSender {
             req = req.timeout(std::time::Duration::from_millis(timeout_ms));
         }
 
+        // reqwest errors carry the full request URL, which may hold a query
+        // credential (Gemini `?key=`). Strip it before formatting.
         let resp = req.send().await.map_err(|e| {
-                if e.is_timeout() {
-                    HttpError::Timeout(e.to_string())
-                } else {
-                    HttpError::Transport(e.to_string())
-                }
-            })?;
+            if e.is_timeout() {
+                HttpError::Timeout(e.without_url().to_string())
+            } else {
+                HttpError::Transport(e.without_url().to_string())
+            }
+        })?;
 
         let status = resp.status();
         let headers = resp.headers().clone();
@@ -4855,7 +5118,7 @@ impl HttpSender for ReqwestHttpSender {
         if request.stream {
             let stream = resp
                 .bytes_stream()
-                .map_err(|e| HttpError::Transport(e.to_string()));
+                .map_err(|e| HttpError::Transport(e.without_url().to_string()));
             Ok(HttpResponse {
                 status,
                 headers,
@@ -4865,7 +5128,7 @@ impl HttpSender for ReqwestHttpSender {
             let body = resp
                 .bytes()
                 .await
-                .map_err(|e| HttpError::Transport(e.to_string()))?;
+                .map_err(|e| HttpError::Transport(e.without_url().to_string()))?;
             Ok(HttpResponse {
                 status,
                 headers,
@@ -5910,6 +6173,19 @@ fn build_upstream_url(
     req: &ProxyRequest,
 ) -> Result<String, UpstreamRefusal> {
     let original_host = OriginalHost::from_headers(&req.headers);
+    // Gemini traffic (and any `?key=` credential on it) may reach only the
+    // Gemini host, never another allowlisted provider host.
+    if provider == Provider::Gemini {
+        if let OriginalHost::Present(host) = original_host {
+            if host != GEMINI_HOST {
+                tracing::warn!(
+                    rule = "provider_host_mismatch",
+                    "x-parapet-original-host refused for the Gemini wire"
+                );
+                return Err(UpstreamRefusal::HostNotAllowed);
+            }
+        }
+    }
     let base = resolver.resolve(provider, original_host.clone())?;
     let expected_raw = match original_host {
         OriginalHost::Present(host) => resolver.base_url_for_host(host),
@@ -8742,6 +9018,38 @@ fn apply_l3_outbound_anthropic(
 
     *content = new_content;
     (Ok(()), blocked_tools)
+}
+
+/// L3-outbound over Gemini model output (`candidates[].content.parts[]`
+/// `functionCall` and Interactions `function_call` steps). Rewrite mode
+/// replaces a blocked call with refusal text in place.
+fn apply_l3_outbound_gemini(
+    response: &mut serde_json::Value,
+    evaluator: &dyn ConstraintEvaluator,
+    config: &Config,
+    block_action: &str,
+) -> (Result<(), String>, Vec<String>) {
+    let replaced = crate::provider::gemini::rewrite_function_calls(response, &mut |parsed| {
+        match parsed {
+            Err(e) => Some(format!("invalid tool call: {e}")),
+            Ok(tc) => match evaluator.evaluate_tool_calls(&[tc], config).first() {
+                Some(ToolCallVerdict::Block { tool_name, reason }) => {
+                    Some(format!("tool '{tool_name}' blocked: {reason}"))
+                }
+                Some(ToolCallVerdict::Allow) | None => None,
+            },
+        }
+    });
+    let names: Vec<String> = replaced.iter().map(|(name, _)| name.clone()).collect();
+    if !replaced.is_empty() && block_action == "error" {
+        let reasons: Vec<String> = replaced.into_iter().map(|(_, reason)| reason).collect();
+        return (Err(reasons.join("; ")), names);
+    }
+    (Ok(()), names)
+}
+
+fn query_has_alt_sse(query: Option<&str>) -> bool {
+    query.is_some_and(|q| q.split('&').any(|pair| pair == "alt=sse"))
 }
 
 fn parse_openai_tool_call(value: &serde_json::Value) -> Result<ToolCall, String> {

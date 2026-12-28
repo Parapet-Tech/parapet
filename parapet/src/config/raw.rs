@@ -114,7 +114,8 @@ pub struct RawEngineConfig {
 pub struct RawSignalLogConfig {
     /// Absolute directory owned by the running user (created 0700).
     pub dir: String,
-    /// Store each exact decoded request body (message text) for replay.
+    /// Store decoded request bodies for replay, masking matching email addresses.
+    /// Masked copies are non-comparable and may still contain sensitive text.
     /// Default false; only for operator-selected runs.
     pub capture_bodies: Option<bool>,
     /// Retention by age in days (default 30).
@@ -254,7 +255,7 @@ fn default_l1_mode() -> String {
 }
 
 fn default_l1_threshold() -> f64 {
-    0.5
+    super::defaults::DEFAULT_L1_THRESHOLD
 }
 
 fn default_l1_min_agree() -> usize {

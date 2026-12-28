@@ -13,6 +13,8 @@
 // - Non-SSE responses passed through as-is
 
 mod classifier;
+pub mod gemini;
+pub mod gemini_l5a;
 mod processor;
 mod types;
 

@@ -6,11 +6,10 @@ the [README Quick Start](../README.md#quick-start).
 
 ## Supported environment
 
-The currently proven first-use environment is **macOS arm64 with Python 3.10 or
-newer** using a **locally built wheel** (`parapet-0.1.0-*.whl` built locally
-from `parapet-py` with Maturin). Parapet is not published to PyPI or npm. The
-protected runtime, evidence store, control socket, and file-effect lifecycle
-are POSIX-only; Windows protected-runtime support is not supported or claimed.
+This procedure uses **macOS arm64 with Python 3.10 or newer** and a
+**locally built wheel** from `parapet-py`. For a published wheel, follow the
+[README Quick Start](../README.md#quick-start). The protected runtime, evidence
+store, control socket, and file-effect lifecycle require a POSIX host.
 Deterministic offline fixture checks do not constitute real-model validation.
 
 ## Build the local wheel
@@ -67,9 +66,9 @@ command -v parapet
 command -v parapet-engine
 ```
 
-The wheel installs only the Python `parapet` package plus the `parapet` and
-`parapet-engine` binaries. `parapet-fetch`, `parapet-scope-audit`, `pg2-diag`,
-and `parapet-eval` are intentionally absent.
+The wheel installs the Python `parapet` package and the `parapet` and
+`parapet-engine` binaries. The Rust tools `parapet-replay`, `parapet-fetch`,
+`parapet-scope-audit`, `pg2-diag` and `parapet-eval` are separate builds.
 
 ## First installed CLI checks
 
@@ -115,6 +114,37 @@ both round to the same digits, the score line adds
 `(raw_relation: effective_raw < threshold)`, `==`, or `>` to show the raw
 relation. Both verdicts exit 0. `--json` and `--record-json` bytes are
 unchanged and keep the raw numbers.
+
+### Upgrading an L1 configuration
+
+An explicit `layers.L1` section that omits `threshold` now uses the shipped
+raw-margin threshold of `0.0` in both block and shadow mode. In v0.3.0 that
+section used `0.5`. Set `threshold: 0.5` explicitly to keep the previous
+boundary. The default configuration with no layer overrides already used
+`0.0`. In shadow mode, an L1 scan that cannot score a message because L0
+emptied it records `no_result`. Block mode still refuses that input.
+
+### Signal logging and replay
+
+Omit `signal_log` to leave logging disabled. When logging is enabled, keyed
+message references let you count repeated content within the same log
+directory even with body capture off. Protect the directory and its key.
+
+`signal_log.capture_bodies` defaults to `false`. Enabling it persists request
+content, including message text, on disk. The logger masks matching email
+addresses in the stored copy. The live request stays unchanged. Other
+sensitive information can remain, so use capture only for selected runs.
+
+Build `parapet-replay` from the same source and with the same build settings
+as the engine. Use `parapet-replay report --dir D` to see masked record and
+address counts. Add `--l1-threshold 0.0 --l1-threshold 0.5` to compare
+thresholds on recorded signals. A nonzero `recompute_mismatches` means the
+calculation could not reproduce some recorded decisions. Older records may
+lack enough information for a comparison.
+
+When replaying a masked body, the tool scores the saved copy, reports
+`comparable: false` and exits with status 3 even if the decisions match.
+A different build digest also prevents comparison.
 
 ## Protected runtime and evidence lifecycle
 
@@ -485,3 +515,76 @@ with `installed_entry_inside_checkout` before starting the engine.
 A missing runtime, package, binary, or other installed input is a hard error in
 every SDK verification command. There is no client fallback to Rust, the other
 SDK, or a checkout source tree.
+
+## Google Gemini (`generateContent` and Interactions)
+
+Parapet scans two Gemini wires with the same inbound layers (L0, L1, L2a,
+L3-inbound, L4) and checks returned function calls with L3-outbound and L5a,
+in JSON and SSE modes:
+
+- `POST /{version}/models/{model}:generateContent` and
+  `:streamGenerateContent?alt=sse` (`version` is `v1`, `v1beta` or `v1alpha`).
+  A stream request without `alt=sse` is refused.
+- `POST /v1beta/interactions` and `POST /v1beta/interactions:createPerUserQuota`.
+
+All other Gemini API paths (`countTokens`, `cachedContents`, `files`,
+interaction GET, cancel and delete) are refused rather than forwarded
+unscanned. Gemini is not available under the `RequiredOpenCode` profile or the
+effect runtime.
+
+Gemini requests go only to `https://generativelanguage.googleapis.com`, or to
+the base URL set in `PARAPET_GENERATIVELANGUAGE_GOOGLEAPIS_COM_BASE_URL`. An
+`x-parapet-original-host` header naming any other host is refused before any
+upstream I/O. The path and query string, including `key=`, are forwarded
+unchanged; transport error text never carries the request URL.
+
+The decoders refuse (HTTP 400, no upstream request) any model-visible content
+Parapet cannot scan:
+
+- media: inline or file data, and image, audio, video or document content,
+  including inside tool results;
+- server-side context: `cachedContent`, a non-null `previous_interaction_id`,
+  stored agents or environments, continuation tokens. Send the full history
+  each turn (`store: false`), as Pi does;
+- server-side tools and their replayed steps: search, URL context, code
+  execution, MCP, file search, maps, computer use;
+- unknown fields, duplicate JSON keys, and an object carrying both the
+  camelCase and snake_case spelling of a field.
+
+Thought summaries are scanned as assistant text. Opaque thought signatures are
+accepted within byte bounds, as the Responses stream path accepts opaque
+`encrypted_content`. Response schemas (`responseSchema`,
+`responseJsonSchema`, Interactions `response_format.schema`), an object
+`tool_choice` and text annotations are scanned as untrusted text; other
+configuration objects (`generationConfig`, `toolConfig`, safety settings)
+accept only their known scalar fields.
+
+A successful non-streaming reply must be strict JSON (no duplicate keys) with
+every function call in a supported position, or Parapet returns 502 instead
+of releasing it. Provider error bodies pass through.
+
+Streams pass through a Gemini event processor that holds every event while a
+function call is open and releases it only after L3-outbound allows the call.
+A blocked call is rewritten to refusal text, or ends the stream with a Google
+error event in error mode. Malformed JSON, unknown event types, protocol
+violations, a call given both whole and as deltas, an open call at end of
+stream, and oversized events or stalled calls fail closed.
+
+With L5a in `redact` mode, Gemini streams are redacted per event: a canary or
+sensitive pattern inside one event's display text is replaced with
+`[REDACTED]`. Function-call names and arguments are never rewritten after
+L3-outbound approved them; a match inside a call ends the stream. When
+sensitive-pattern regexes are configured (the shipped default), streamed
+text is held until the turn ends, as for the other wires, up to 64K
+characters; with canary tokens only, it is held by the redaction window. A
+match split across events ends the stream with an error event before any
+part of it is released, as do the hold limits (text, bytes, event count, and
+a 30 second gap while text is held).
+
+Client setup:
+
+- Pi: set the provider `baseUrl` in `models.json` to
+  `http://127.0.0.1:9800/v1beta`.
+- Hermes uses its native Gemini client only when the base URL host is
+  `googleapis.com`; behind a localhost base URL it falls back to its
+  OpenAI-compatible client, which Parapet scans as Chat Completions.

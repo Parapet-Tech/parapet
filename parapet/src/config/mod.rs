@@ -485,6 +485,27 @@ engine:
         );
     }
 
+    /// An `L1:` section without `threshold` keeps the shipped boundary, so a
+    /// shadow run with only `mode: shadow` mirrors what block mode would do.
+    #[test]
+    fn l1_section_without_threshold_uses_shipped_threshold() {
+        let shipped = load_config(&StringSource { content: "parapet: v1\n".to_string() })
+            .unwrap()
+            .policy
+            .layers
+            .l1
+            .unwrap()
+            .threshold;
+        for l1 in ["{ mode: shadow }", "{ mode: block }", "{}"] {
+            let cfg = load_config(&StringSource {
+                content: format!("parapet: v1\nlayers:\n  L1: {l1}\n"),
+            })
+            .unwrap();
+            let got = cfg.policy.layers.l1.unwrap().threshold;
+            assert_eq!(got.to_bits(), shipped.to_bits(), "{l1}");
+        }
+    }
+
     #[test]
     fn unknown_trust_policy_values_parsed() {
         let yaml = r#"

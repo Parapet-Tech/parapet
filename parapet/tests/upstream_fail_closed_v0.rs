@@ -3976,3 +3976,98 @@ async fn streaming_redaction_cross_delta_leading_id_retry_full_handler() {
     );
     assert!(sse_text.contains("[REDACTED]"));
 }
+
+/// A query credential (Gemini `?key=`) must not reach `HttpError` text on
+/// any sender failure: refused connection, timeout, closed connection, or a
+/// body stream cut short. reqwest errors carry the URL unless stripped.
+#[tokio::test]
+async fn query_credential_never_appears_in_sender_errors() {
+    use futures_util::StreamExt;
+    use parapet::engine::HttpBody;
+
+    const KEY: &str = "sentinel-QUERYKEY-c41";
+    let sender = ReqwestHttpSender::new(production_http_client());
+    let req = |port: u16, stream: bool, timeout_ms: u64| HttpRequest {
+        method: Method::POST,
+        url: format!("http://127.0.0.1:{port}/v1beta/models/m:generateContent?key={KEY}&alt=sse"),
+        headers: HeaderMap::new(),
+        body: Bytes::from_static(b"{}"),
+        timeout_ms: Some(timeout_ms),
+        stream,
+    };
+    let assert_clean = |what: &str, text: String| {
+        assert!(!text.contains(KEY), "{what} leaked the query key: {text}");
+        assert!(!text.contains("key="), "{what} leaked the query: {text}");
+    };
+
+    // 1. Connection refused: bind then drop to get a closed port.
+    let closed_port = {
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let err = sender
+        .send(req(closed_port, false, 2000))
+        .await
+        .err()
+        .expect("refused");
+    assert_clean("refused", format!("{err} {err:?}"));
+
+    // 2. Timeout: accept and hold the connection without answering.
+    let hold = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let hold_port = hold.local_addr().unwrap().port();
+    let holder = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = hold.accept().await {
+            held.push(s);
+        }
+    });
+    let err = sender
+        .send(req(hold_port, false, 200))
+        .await
+        .err()
+        .expect("timeout");
+    assert!(
+        matches!(err, parapet::engine::HttpError::Timeout(_)),
+        "{err:?}"
+    );
+    assert_clean("timeout", format!("{err} {err:?}"));
+    holder.abort();
+
+    // 3/4. Headers promise more body than is sent, then the peer closes:
+    // full-body read fails, and the streaming body yields an error item.
+    let short = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let short_port = short.local_addr().unwrap().port();
+    let shorter = tokio::spawn(async move {
+        while let Ok((mut s, _)) = short.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1000\r\ncontent-type: text/event-stream\r\n\r\ndata: {}\n\n")
+                .await;
+            let _ = s.shutdown().await;
+        }
+    });
+    let err = sender
+        .send(req(short_port, false, 2000))
+        .await
+        .err()
+        .expect("short body");
+    assert_clean("full body", format!("{err} {err:?}"));
+
+    let resp = sender
+        .send(req(short_port, true, 2000))
+        .await
+        .expect("stream head");
+    let HttpBody::Stream(mut body) = resp.body else {
+        panic!("expected stream body");
+    };
+    let mut saw_err = false;
+    while let Some(item) = body.next().await {
+        if let Err(err) = item {
+            assert_clean("stream body", format!("{err} {err:?}"));
+            saw_err = true;
+        }
+    }
+    assert!(saw_err, "truncated stream should yield an error item");
+    shorter.abort();
+}

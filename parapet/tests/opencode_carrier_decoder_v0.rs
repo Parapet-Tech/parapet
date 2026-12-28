@@ -561,6 +561,23 @@ fn system_slot_metadata_identifies_only_provider_system_slots() {
             .map(|m| m.is_system_slot)
             .collect();
     assert_eq!(anthropic_no_system_slots, vec![false, false]);
+
+    // Claude Code per-turn control: a `system` turn inside `messages[]`.
+    let anthropic_turn = serde_json::to_vec(&json!({
+        "system": "top",
+        "messages": [
+            {"role": "user", "content": "u1"},
+            {"role": "system", "content": [{"type": "text", "text": "s1"}]},
+            {"role": "assistant", "content": "a1"}
+        ]
+    }))
+    .unwrap();
+    let anthropic_turn_slots: Vec<bool> = decode_messages(ProviderType::Anthropic, &anthropic_turn)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.is_system_slot)
+        .collect();
+    assert_eq!(anthropic_turn_slots, vec![true, false, true, false]);
 }
 
 #[test]

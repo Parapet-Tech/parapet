@@ -2886,9 +2886,12 @@ async fn w4c3_pre_l1_exit_emits_not_evaluated_and_single_external_sink_delivery(
     use parapet::proxy::{ProxyRequest, VerifiedCarrierNextStage};
 
     let make_verified_and_body = |sequence: u64| {
+        // A `tool` role is OpenAI-only, so this verified chat body cannot
+        // decode as Anthropic (system + user alone now can).
         let messages: &[Msg<'_>] = &[
             benign_system("Repository rule: keep tests green.\n"),
             ("user", vec![("Hello", Source::User)]),
+            ("tool", vec![("ok", Source::ToolResult)]),
         ];
         let body = chat_body(wire_messages(messages, |_, _| {}));
         let req = signed_request_seq(messages, sequence);

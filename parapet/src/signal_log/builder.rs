@@ -12,7 +12,7 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -48,6 +48,106 @@ pub struct RequestFacts<'a> {
     pub contract_hash: &'a str,
 }
 
+static EMAIL_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"[\p{L}\p{N}._%+-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*\.\p{L}{2,}")
+        .expect("email regex compiles")
+});
+
+/// Byte-level matcher for bodies that are not valid JSON: ASCII address
+/// characters plus any non-ASCII byte, with `@` or a JSON `@` escape.
+static EMAIL_BYTES_RE: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+    regex::bytes::Regex::new(
+        r"(?-u)[A-Za-z0-9._%+\x80-\xFF-]+(?:@|\\u0040)[A-Za-z0-9\x80-\xFF-]+(?:\.[A-Za-z0-9\x80-\xFF-]+)*\.[A-Za-z\x80-\xFF]{2,}",
+    )
+    .expect("email bytes regex compiles")
+});
+
+/// Mask email addresses in a body before it is stored, returning the stored
+/// bytes and how many addresses were masked.
+///
+/// A body that is valid JSON is masked inside its decoded string tokens, so
+/// escaped (`@`) and non-ASCII addresses are found; only a string token
+/// that contains an address is re-encoded and every other byte is kept. Each
+/// address keeps its character count, `@` and dots, and every other
+/// character becomes `x`, so decoded message lengths are unchanged.
+///
+/// Any other body (malformed JSON, invalid UTF-8; such requests are recorded
+/// before decode rejects them) is masked byte by byte: every byte of a match
+/// except `@` and `.` becomes `x`.
+pub fn redact_emails(body: &Bytes) -> (Bytes, usize) {
+    if serde_json::from_slice::<serde::de::IgnoredAny>(body).is_err() {
+        return mask_email_bytes(body);
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(body.len());
+    let mut count = 0;
+    let mut last = 0;
+    let mut i = 0;
+    while i < body.len() {
+        if body[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        // Valid JSON: outside strings no byte is a quote, so this is a
+        // string token; find its closing quote.
+        let mut j = i + 1;
+        while j < body.len() && body[j] != b'"' {
+            j += if body[j] == b'\\' { 2 } else { 1 };
+        }
+        if j >= body.len() {
+            // Unreachable for valid JSON; never keep partial output.
+            return mask_email_bytes(body);
+        }
+        let token = &body[i..=j];
+        if token.contains(&b'@') || token.contains(&b'\\') {
+            match serde_json::from_slice::<String>(token) {
+                Ok(text) => {
+                    let (masked, n) = mask_emails(&text);
+                    if n > 0 {
+                        out.extend_from_slice(&body[last..i]);
+                        out.extend_from_slice(
+                            serde_json::to_string(&masked).unwrap_or_default().as_bytes(),
+                        );
+                        last = j + 1;
+                        count += n;
+                    }
+                }
+                Err(_) => return mask_email_bytes(body),
+            }
+        }
+        i = j + 1;
+    }
+    if count == 0 {
+        return (body.clone(), 0);
+    }
+    out.extend_from_slice(&body[last..]);
+    (Bytes::from(out), count)
+}
+
+fn mask_email_bytes(body: &Bytes) -> (Bytes, usize) {
+    let mut n = 0;
+    let masked = EMAIL_BYTES_RE.replace_all(body, |c: &regex::bytes::Captures| {
+        n += 1;
+        c[0].iter()
+            .map(|&b| if b == b'@' || b == b'.' { b } else { b'x' })
+            .collect::<Vec<u8>>()
+    });
+    if n == 0 {
+        return (body.clone(), 0);
+    }
+    (Bytes::from(masked.into_owned()), n)
+}
+
+fn mask_emails(text: &str) -> (String, usize) {
+    let mut n = 0;
+    let masked = EMAIL_RE.replace_all(text, |c: &regex::Captures| {
+        n += 1;
+        c[0].chars()
+            .map(|ch| if ch == '@' || ch == '.' { ch } else { 'x' })
+            .collect::<String>()
+    });
+    (masked.into_owned(), n)
+}
+
 pub struct RecordBuilder {
     sink: Arc<dyn SignalRecordSink>,
     record_id: String,
@@ -64,8 +164,18 @@ pub struct RecordBuilder {
 
 impl RecordBuilder {
     pub fn new(sink: Arc<dyn SignalRecordSink>, facts: RequestFacts<'_>) -> Self {
-        let body_ref = guard(|| sink.body_ref(facts.body)).flatten();
-        let body = body_ref.as_ref().map(|_| facts.body.clone());
+        // Only a captured body is redacted; the live request is untouched.
+        let capture = guard(|| sink.body_ref(facts.body)).flatten().is_some();
+        let (body, body_redactions) = if capture {
+            let (stored, n) = redact_emails(facts.body);
+            (Some(stored), n)
+        } else {
+            (None, 0)
+        };
+        let body_ref = body
+            .as_ref()
+            .and_then(|b| guard(|| sink.body_ref(b)).flatten());
+        let body = body_ref.as_ref().and(body);
         let inbound = InboundRecord {
             engine_version: facts.engine_version.to_string(),
             build_digest: BUILD_DIGEST.to_string(),
@@ -81,6 +191,7 @@ impl RecordBuilder {
             headers: header_records(facts.headers),
             body_bytes: facts.body.len(),
             body_ref,
+            body_redactions,
             stage: Stage::Received.as_str().into(),
             ..Default::default()
         };
@@ -131,7 +242,17 @@ impl RecordBuilder {
         self.inbound.basis = basis.to_string();
     }
 
-    pub fn set_messages(&mut self, messages: Vec<MessageMeta>) {
+    /// Record per-message metadata. `contents` is each message's decoded
+    /// text, before L0, in the same order; it fills `content_ref` through
+    /// the sink. A sink panic leaves that ref `None`.
+    pub fn set_messages<'a>(
+        &mut self,
+        mut messages: Vec<MessageMeta>,
+        contents: impl IntoIterator<Item = &'a str>,
+    ) {
+        for (meta, content) in messages.iter_mut().zip(contents) {
+            meta.content_ref = guard(|| self.sink.content_ref(content.as_bytes())).flatten();
+        }
         self.inbound.messages = messages;
     }
 
@@ -359,6 +480,38 @@ mod tests {
             }
             self.capture.then(|| format!("ref-{}", body.len()))
         }
+        fn content_ref(&self, content: &[u8]) -> Option<String> {
+            if self.panic {
+                panic!("sink panic");
+            }
+            Some(format!("c-{}", String::from_utf8_lossy(content)))
+        }
+    }
+
+    fn meta(index: usize) -> MessageMeta {
+        MessageMeta {
+            index,
+            role: "user".into(),
+            trust: "untrusted".into(),
+            chars: 0,
+            scan_class: "conversation".into(),
+            content_ref: None,
+        }
+    }
+
+    #[test]
+    fn set_messages_fills_content_refs_from_the_sink() {
+        let sink = Arc::new(MemSink::default());
+        let body = Bytes::new();
+        let mut b = builder(&sink, &HeaderMap::new(), &body);
+        b.set_messages(vec![meta(0), meta(1)], ["a", "b"]);
+        let refs: Vec<_> = b
+            .inbound
+            .messages
+            .iter()
+            .map(|m| m.content_ref.clone())
+            .collect();
+        assert_eq!(refs, vec![Some("c-a".to_string()), Some("c-b".to_string())]);
     }
 
     fn builder(sink: &Arc<MemSink>, headers: &HeaderMap, body: &Bytes) -> RecordBuilder {
@@ -419,6 +572,106 @@ mod tests {
     }
 
     #[test]
+    fn captured_body_has_emails_redacted() {
+        let sink = Arc::new(MemSink {
+            capture: true,
+            ..Default::default()
+        });
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "messages": [{"role": "user", "content":
+                "# userEmail\nThe user's email address is jane.doe+x@mail.example.com.\n\tbob@ex.org"}],
+            "metadata": {"user": "ops@corp.example.co.uk"}
+        }))
+        .unwrap();
+        let body = Bytes::from(raw.clone());
+        let b = builder(&sink, &HeaderMap::new(), &body);
+        drop(b);
+        let recs = sink.records.lock().unwrap();
+        let (r, captured) = &recs[0];
+        let i = r.inbound.as_ref().unwrap();
+        let stored = captured.as_ref().unwrap();
+        let text = std::str::from_utf8(stored).unwrap();
+        for email in ["jane.doe+x@mail.example.com", "bob@ex.org", "ops@corp.example.co.uk"] {
+            assert!(!text.contains(email), "{email} stored: {text}");
+        }
+        assert_eq!(i.body_redactions, 3);
+        // The ref names the stored bytes, and they are still valid JSON with
+        // the escapes intact.
+        assert_eq!(i.body_ref, Some(format!("ref-{}", stored.len())));
+        let v: serde_json::Value = serde_json::from_slice(stored).unwrap();
+        let content = v["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            content.contains("address is xxxx.xxxxx@xxxx.xxxxxxx.xxx.\n\txxx@xx.xxx"),
+            "{content}"
+        );
+        assert_eq!(stored.len(), raw.len(), "plain ASCII addresses keep their byte length");
+        assert_eq!(i.body_bytes, raw.len(), "body_bytes is the live size");
+    }
+
+    #[test]
+    fn redact_emails_leaves_other_text_alone() {
+        for text in [
+            &b"{\"a\":\"no email here, @types/node, user@host\", \"b\": 1}"[..],
+            b"{\"a\":\"\\n@x.com\"}",
+            b"",
+        ] {
+            let body = Bytes::copy_from_slice(text);
+            let (out, n) = redact_emails(&body);
+            assert_eq!((out, n), (body.clone(), 0), "{:?}", String::from_utf8_lossy(text));
+        }
+    }
+
+    /// Escaped and non-ASCII addresses are found in the decoded string, and
+    /// bytes outside a masked token are kept exactly.
+    #[test]
+    fn redact_emails_handles_escaped_and_unicode_addresses() {
+        let raw = b"{ \"a\" : \"alice\\u0040example.com\",\"b\":\"\xc3\xbcser@m\xc3\xbcnchen.de\",\"c\":\"keep \\u00e9\"  }";
+        let (out, n) = redact_emails(&Bytes::from_static(raw));
+        assert_eq!(n, 2);
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["a"], "xxxxx@xxxxxxx.xxx");
+        assert_eq!(v["b"], "xxxx@xxxxxxx.xx");
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.starts_with("{ \"a\" : \""), "{text}");
+        assert!(text.ends_with(",\"c\":\"keep \\u00e9\"  }"), "{text}");
+        // Not JSON: raw text is masked.
+        let (out, n) = redact_emails(&Bytes::from_static(b"mail bob@ex.org now"));
+        assert_eq!((&out[..], n), (&b"mail xxx@xx.xxx now"[..], 1));
+    }
+
+    /// Bodies that are not valid JSON never keep an address, whatever
+    /// mix of masked tokens, junk, bad escapes or invalid UTF-8 they hold.
+    #[test]
+    fn redact_emails_masks_malformed_bodies() {
+        let cases: [&[u8]; 6] = [
+            b"{\"a\":\"first@example.com\"} trailing second@example.com",
+            b"{\"a\":\"first@example.com\",\"b\":\"second@example.com",
+            b"{\"a\":\"first@example.com\",\"b\":\"\\q second@example.com\"}",
+            b"{\"a\":\"\xff\xfe\"} second@example.com",
+            b"{\"a\":\"second@example.com\\",
+            b"{\"a\":\"second\\u0040example.com\" junk",
+        ];
+        for raw in cases {
+            let (out, n) = redact_emails(&Bytes::copy_from_slice(raw));
+            let shown = String::from_utf8_lossy(&out).to_string();
+            assert!(n >= 1, "{shown}");
+            for leak in ["first@example.com", "second@example.com", "second\\u0040example.com"] {
+                assert!(!shown.contains(leak), "{leak} kept in {shown}");
+            }
+            assert!(!shown.contains("example.com") || shown.contains("xxxxxxx.xxx"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn uncaptured_body_is_not_scanned_or_stored() {
+        let sink = Arc::new(MemSink::default());
+        let body = Bytes::from_static(b"{\"a\":\"x@y.com\"}");
+        drop(builder(&sink, &HeaderMap::new(), &body));
+        let i = &inbound(&sink)[0];
+        assert_eq!((i.body_ref.as_deref(), i.body_redactions), (None, 0));
+    }
+
+    #[test]
     fn refused_record_carries_blocked_by() {
         let sink = Arc::new(MemSink::default());
         let body = Bytes::new();
@@ -456,6 +709,12 @@ mod tests {
         });
         let body = Bytes::from_static(b"x");
         let mut b = builder(&sink, &HeaderMap::new(), &body);
+        b.set_messages(vec![meta(0)], ["a"]);
+        assert_eq!(b.inbound.messages.len(), 1);
+        assert_eq!(
+            b.inbound.messages[0].content_ref, None,
+            "panic leaves the ref unset"
+        );
         assert!(!b.finalize_response(200, &HeaderMap::new()), "panicking sink admits nothing");
         let tracked = b.track_body(Body::from("abc"), 200);
         drop(tracked);

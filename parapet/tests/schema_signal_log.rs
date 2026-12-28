@@ -73,7 +73,7 @@ fn valid_signal_log_fixture_passes_schema_and_loader() {
     );
     assert_eq!(props["queue_len"]["default"], Value::from(1024));
 
-    // User-facing warning about body capture persisting exact request content.
+    // Even a masked body persists sensitive request content.
     let desc = props["capture_bodies"]["description"]
         .as_str()
         .expect("capture_bodies description");
@@ -81,6 +81,25 @@ fn valid_signal_log_fixture_passes_schema_and_loader() {
         desc.to_ascii_lowercase().contains("persists")
             && desc.to_ascii_lowercase().contains("request"),
         "capture_bodies schema description must warn about persisting request content: {desc}"
+    );
+}
+
+#[test]
+fn capture_warnings_explain_email_masking_and_replay_limits() {
+    let (schema, _) = compiled_schema();
+    let config = &schema["$defs"]["signalLogConfig"];
+    let capture = &config["properties"]["capture_bodies"];
+    for section in [&schema["properties"]["signal_log"], config, capture] {
+        let desc = section["description"].as_str().unwrap().to_ascii_lowercase();
+        assert!(
+            desc.contains("mask") && desc.contains("email"),
+            "body capture must disclose email masking: {desc}"
+        );
+    }
+    let desc = capture["description"].as_str().unwrap().to_ascii_lowercase();
+    assert!(
+        desc.contains("replay") && desc.contains("compar"),
+        "capture_bodies must explain replay comparability: {desc}"
     );
 }
 
