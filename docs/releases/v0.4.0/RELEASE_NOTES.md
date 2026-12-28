@@ -14,7 +14,8 @@ This remains a research release. It is not stable or production-ready.
 - Fixed Anthropic `messages` system-turn parsing so clients sending a system
   turn inside `messages` are accepted instead of failing with HTTP 400. In
   paired live Claude Code sessions, startup HTTP 400 errors dropped from 18 to
-  0 across four benign tasks while canary L1 scores remained identical.
+  0 across six paired tasks (four benign and two canary), and both canary L1
+  raw scores remained identical.
 
 ### Google Gemini (`generateContent` and Interactions)
 
