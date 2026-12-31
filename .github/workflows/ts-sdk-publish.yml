@@ -126,9 +126,83 @@ jobs:
             echo "actor=parapet-worker:319884068 reviewer=protected-environment"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  publish:
-    name: Build and publish reviewed TypeScript package
+  build:
+    name: Build, test, and pack TypeScript package
     needs: identity
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      tarball_name: ${{ steps.pack.outputs.tarball_name }}
+      tarball_sha256: ${{ steps.pack.outputs.tarball_sha256 }}
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+      EXPECTED_TREE: ${{ inputs.expected_tree }}
+      EXPECTED_ARCHIVE_SHA256: ${{ inputs.expected_archive_sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+
+      - name: Verify tagged source bindings before unprivileged build
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          [[ "$RELEASE_TAG" =~ $tag_re ]]
+          test "$GITHUB_RUN_ATTEMPT" = "1"
+          test "$(git cat-file -t "refs/tags/$RELEASE_TAG")" = "tag"
+          test "$(git rev-parse "refs/tags/$RELEASE_TAG^{}")" = "$EXPECTED_COMMIT"
+          test "$(git rev-parse "$EXPECTED_COMMIT^{tree}")" = "$EXPECTED_TREE"
+          test "$(git archive --format=tar "$EXPECTED_COMMIT" | sha256sum | awk '{print $1}')" = "$EXPECTED_ARCHIVE_SHA256"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          test -z "$(git status --porcelain)"
+          test "$(python3 -c 'import tomllib; print(tomllib.load(open("parapet-py/pyproject.toml","rb"))["project"]["version"])')" = "${RELEASE_TAG#v}"
+
+      - name: Set up Node.js 24 for unprivileged build
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: parapet-ts/package-lock.json
+
+      - id: pack
+        name: Install, test, build, and pack reviewed tarball
+        working-directory: parapet-ts
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          [[ "$RELEASE_TAG" =~ $tag_re ]]
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build
+          rm -rf ../dist-npm
+          mkdir -p ../dist-npm
+          expected_name="parapet-tech-parapet-${RELEASE_TAG#v}.tgz"
+          npm pack --pack-destination ../dist-npm
+          test -f "../dist-npm/$expected_name"
+          test ! -L "../dist-npm/$expected_name"
+          test "$(find ../dist-npm -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" = "1"
+          tarball_sha256=$(sha256sum "../dist-npm/$expected_name" | awk '{print $1}')
+          echo "tarball_name=$expected_name" >> "$GITHUB_OUTPUT"
+          echo "tarball_sha256=$tarball_sha256" >> "$GITHUB_OUTPUT"
+          echo "npm_tarball=$expected_name sha256=$tarball_sha256" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload built tarball for privileged publisher
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: parapet-ts-package
+          path: dist-npm/parapet-tech-parapet-*.tgz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish verified tarball to npm
+    needs: [identity, build]
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -144,6 +218,8 @@ jobs:
       EXPECTED_ARCHIVE_SHA256: ${{ inputs.expected_archive_sha256 }}
       CONTROL_COMMIT: ${{ inputs.control_commit }}
       EXPECTED_WORKFLOW_SHA256: ${{ inputs.workflow_sha256 }}
+      BUILT_TARBALL_NAME: ${{ needs.build.outputs.tarball_name }}
+      BUILT_TARBALL_SHA256: ${{ needs.build.outputs.tarball_sha256 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -180,12 +256,100 @@ jobs:
               raise SystemExit("parapet-ts/package-lock.json version mismatch")
           PY
 
-      - name: Set up Node.js 24 (npm OIDC Trusted Publishing)
+      - name: Download built package artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: parapet-ts-package
+          path: dist-npm
+
+      - name: Verify tarball digest, metadata, and file set
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from hashlib import sha256
+          from hmac import compare_digest
+          import json
+          import os
+          from pathlib import Path, PurePosixPath
+          import re
+          import tarfile
+
+          tag = os.environ["RELEASE_TAG"]
+          if re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag) is None:
+              raise SystemExit("invalid release tag")
+          version = tag[1:]
+          expected_name = f"parapet-tech-parapet-{version}.tgz"
+          if os.environ.get("BUILT_TARBALL_NAME") != expected_name:
+              raise SystemExit("built tarball name mismatch")
+          expected_digest = os.environ.get("BUILT_TARBALL_SHA256", "")
+          if re.fullmatch(r"[0-9a-f]{64}", expected_digest) is None:
+              raise SystemExit("invalid built tarball sha256")
+
+          dist_dir = Path("dist-npm")
+          if dist_dir.is_symlink() or not dist_dir.is_dir():
+              raise SystemExit("dist-npm must be a regular directory")
+          entries = list(dist_dir.iterdir())
+          if len(entries) != 1:
+              raise SystemExit(f"expected exactly one tarball in dist-npm, found {len(entries)}")
+          tarball = entries[0]
+          if tarball.is_symlink() or not tarball.is_file() or tarball.name != expected_name:
+              raise SystemExit(f"unexpected tarball entry: {tarball.name}")
+          observed_digest = sha256(tarball.read_bytes()).hexdigest()
+          if not compare_digest(observed_digest, expected_digest):
+              raise SystemExit("tarball sha256 does not match build output")
+
+          allowed_root_files = {"package/package.json", "package/README.md", "package/LICENSE"}
+          required_files = allowed_root_files | {
+              "package/dist/index.js",
+              "package/dist/index.d.ts",
+          }
+          seen_files = set()
+          extracted = {}
+          with tarfile.open(tarball, "r:gz") as archive:
+              for member in archive.getmembers():
+                  if member.issym() or member.islnk() or not (member.isfile() or member.isdir()):
+                      raise SystemExit(f"unsupported tar member type: {member.name}")
+                  if member.isdir():
+                      continue
+                  raw_name = member.name.removeprefix("./")
+                  pure = PurePosixPath(raw_name)
+                  if pure.is_absolute() or ".." in pure.parts or raw_name != str(pure):
+                      raise SystemExit(f"unsafe tar member path: {member.name}")
+                  if pure.name == ".npmrc":
+                      raise SystemExit(f"forbidden .npmrc inside tarball: {member.name}")
+                  if raw_name in seen_files:
+                      raise SystemExit(f"duplicate tar member: {raw_name}")
+                  in_dist = len(pure.parts) >= 3 and pure.parts[:2] == ("package", "dist")
+                  if raw_name not in allowed_root_files and not in_dist:
+                      raise SystemExit(f"unexpected file in tarball: {raw_name}")
+                  seen_files.add(raw_name)
+                  if raw_name in allowed_root_files:
+                      handle = archive.extractfile(member)
+                      if handle is None:
+                          raise SystemExit(f"unreadable tar member: {raw_name}")
+                      extracted[raw_name] = handle.read()
+
+          missing = required_files - seen_files
+          if missing:
+              raise SystemExit(f"tarball missing required files: {sorted(missing)}")
+
+          pkg = json.loads(extracted["package/package.json"].decode("utf-8"))
+          repo_pkg = json.loads(Path("parapet-ts/package.json").read_text(encoding="utf-8"))
+          if pkg.get("name") != "@parapet-tech/parapet" or pkg.get("version") != version:
+              raise SystemExit("tarball package.json name/version mismatch")
+          if pkg != repo_pkg:
+              raise SystemExit("tarball package.json differs from checked-out parapet-ts/package.json")
+          if extracted["package/README.md"] != Path("parapet-ts/README.md").read_bytes():
+              raise SystemExit("tarball README.md differs from checked-out parapet-ts/README.md")
+          if extracted["package/LICENSE"] != Path("parapet-ts/LICENSE").read_bytes():
+              raise SystemExit("tarball LICENSE differs from checked-out parapet-ts/LICENSE")
+          PY
+
+      - name: Set up Node.js 24 (no cache, no auth config)
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
-          cache: npm
-          cache-dependency-path: parapet-ts/package-lock.json
 
       - name: Verify npm CLI supports Trusted Publishing
         shell: bash
@@ -202,17 +366,6 @@ jobs:
           if parsed < (11, 5, 1):
               raise SystemExit(f"npm >= 11.5.1 is required for OIDC Trusted Publishing, got {raw}")
           PY
-
-      - name: Install, verify, and build reviewed package
-        working-directory: parapet-ts
-        shell: bash
-        run: |
-          set -euo pipefail
-          npm ci
-          npm run typecheck
-          npm test
-          npm run build
-          npm pack --dry-run
 
       - name: Stop if npm already has this version
         shell: bash
@@ -235,10 +388,13 @@ jobs:
           test -z "${NPM_CONFIG_USERCONFIG:-}"
           test ! -e "$HOME/.npmrc"
           test ! -e "parapet-ts/.npmrc"
+          test ! -e "dist-npm/.npmrc"
 
-      - name: Publish reviewed package once
-        working-directory: parapet-ts
+      - name: Publish verified tarball once
+        working-directory: dist-npm
         shell: bash
         run: |
           set -euo pipefail
-          npm publish --provenance --access public
+          tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          [[ "$RELEASE_TAG" =~ $tag_re ]]
+          npm publish --ignore-scripts --provenance --access public "./parapet-tech-parapet-${RELEASE_TAG#v}.tgz"

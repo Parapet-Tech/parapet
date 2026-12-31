@@ -752,7 +752,7 @@ class ReleasePublicationControlTests(unittest.TestCase):
                     self.assertIsNotNone(check)
                     assert check is not None
                     self.assertLess(check.start(), use.start())
-        self.assertEqual(guarded, 11)
+        self.assertEqual(guarded, 14)
 
     def test_inputs_never_interpolate_into_shell(self):
         for name in self.WORKFLOWS:
@@ -848,7 +848,10 @@ class ReleasePublicationControlTests(unittest.TestCase):
         self.assertIn("npm run typecheck", npm)
         self.assertIn("npm test", npm)
         self.assertIn("npm run build", npm)
-        self.assertIn("npm publish --provenance --access public", npm)
+        self.assertIn(
+            'npm publish --ignore-scripts --provenance --access public "./parapet-tech-parapet-${RELEASE_TAG#v}.tgz"',
+            npm,
+        )
         self.assertIn(
             '"https://registry.npmjs.org/%40parapet-tech%2Fparapet/${RELEASE_TAG#v}"',
             npm,
@@ -862,6 +865,138 @@ class ReleasePublicationControlTests(unittest.TestCase):
         self.assertIn("{name,body}", github)
         self.assertNotIn("downloadCount", github)
         self.assertIn("{id,name,size,digest,state,contentType,updatedAt}", github)
+
+    def test_npm_publisher_isolates_build_and_verifies_tarball(self):
+        import io
+        import tarfile
+
+        npm = self.workflow("ts-sdk-publish.yml")
+        before_build, rest = npm.split("\n  build:\n", 1)
+        build_job, publish_job = rest.split("\n  publish:\n", 1)
+
+        # Unprivileged jobs must never hold OIDC minting authority or the npm environment.
+        for label, section in (("identity", before_build), ("build", build_job)):
+            with self.subTest(unprivileged_job=label):
+                self.assertNotIn("id-token: write", section)
+                self.assertNotIn("environment:", section)
+        self.assertIn("npm ci", build_job)
+        self.assertIn("npm run typecheck", build_job)
+        self.assertIn("npm test", build_job)
+        self.assertIn("npm run build", build_job)
+        self.assertIn("npm pack --pack-destination ../dist-npm", build_job)
+
+        # Privileged publisher must not restore caches or run build/test/lifecycle scripts.
+        self.assertIn("needs: [identity, build]", publish_job)
+        self.assertIn("id-token: write", publish_job)
+        self.assertIn("name: npm", publish_job)
+        self.assertNotIn("contents: write", publish_job)
+        self.assertNotIn("cache:", publish_job)
+        self.assertNotIn("registry-url:", publish_job)
+        self.assertNotIn("npm ci", publish_job)
+        self.assertNotIn("npm test", publish_job)
+        self.assertNotIn("npm run", publish_job)
+        self.assertIn("working-directory: dist-npm", publish_job)
+        self.assertIn(
+            'npm publish --ignore-scripts --provenance --access public "./parapet-tech-parapet-${RELEASE_TAG#v}.tgz"',
+            publish_job,
+        )
+
+        # Execute the real tarball-verification step against valid and tampered tarballs.
+        verifier = self.workflow_python(
+            "ts-sdk-publish.yml", "Verify tarball digest, metadata, and file set"
+        )
+        pkg_bytes = json.dumps(
+            {"name": "@parapet-tech/parapet", "version": SYNTHETIC_VERSION}
+        ).encode("utf-8")
+        readme_bytes = b"# @parapet-tech/parapet\n"
+        license_bytes = b"Apache-2.0\n"
+
+        def run_verifier(
+            members: dict[str, bytes | tuple[str, str]],
+            *,
+            override_digest: str | None = None,
+        ) -> subprocess.CompletedProcess[str]:
+            with tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                (root / "parapet-ts").mkdir()
+                (root / "parapet-ts" / "package.json").write_bytes(pkg_bytes)
+                (root / "parapet-ts" / "README.md").write_bytes(readme_bytes)
+                (root / "parapet-ts" / "LICENSE").write_bytes(license_bytes)
+                dist = root / "dist-npm"
+                dist.mkdir()
+                name = f"parapet-tech-parapet-{SYNTHETIC_VERSION}.tgz"
+                tarball = dist / name
+                with tarfile.open(tarball, "w:gz") as archive:
+                    for path, payload in members.items():
+                        info = tarfile.TarInfo(name=path)
+                        if isinstance(payload, tuple):
+                            kind, target = payload
+                            info.type = tarfile.SYMTYPE if kind == "symlink" else tarfile.LNKTYPE
+                            info.linkname = target
+                            archive.addfile(info)
+                        else:
+                            info.size = len(payload)
+                            archive.addfile(info, io.BytesIO(payload))
+                digest = override_digest or hashlib.sha256(tarball.read_bytes()).hexdigest()
+                return subprocess.run(
+                    [sys.executable, "-c", verifier],
+                    cwd=root,
+                    env={
+                        **os.environ,
+                        "RELEASE_TAG": SYNTHETIC_TAG,
+                        "BUILT_TARBALL_NAME": name,
+                        "BUILT_TARBALL_SHA256": digest,
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+        valid_members: dict[str, bytes | tuple[str, str]] = {
+            "package/package.json": pkg_bytes,
+            "package/README.md": readme_bytes,
+            "package/LICENSE": license_bytes,
+            "package/dist/index.js": b"export {};\n",
+            "package/dist/index.d.ts": b"export {};\n",
+        }
+        ok = run_verifier(valid_members)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+        tampered_cases: list[tuple[str, dict[str, bytes | tuple[str, str]], str | None]] = [
+            ("wrong digest", valid_members, "0" * 64),
+            (
+                "tampered package.json",
+                {
+                    **valid_members,
+                    "package/package.json": json.dumps(
+                        {
+                            "name": "@parapet-tech/parapet",
+                            "version": SYNTHETIC_VERSION,
+                            "scripts": {"postinstall": "evil"},
+                        }
+                    ).encode("utf-8"),
+                },
+                None,
+            ),
+            ("modified README", {**valid_members, "package/README.md": b"tampered\n"}, None),
+            ("modified LICENSE", {**valid_members, "package/LICENSE": b"MIT\n"}, None),
+            ("unexpected root file", {**valid_members, "package/evil.js": b"x"}, None),
+            (".npmrc in dist", {**valid_members, "package/dist/.npmrc": b"//r/:_authToken=x"}, None),
+            (
+                "symlink member",
+                {**valid_members, "package/dist/link.js": ("symlink", "/etc/passwd")},
+                None,
+            ),
+            (
+                "missing dist/index.js",
+                {k: v for k, v in valid_members.items() if k != "package/dist/index.js"},
+                None,
+            ),
+        ]
+        for label, members, override in tampered_cases:
+            with self.subTest(tampered=label):
+                res = run_verifier(members, override_digest=override)
+                self.assertNotEqual(res.returncode, 0, f"expected failure for {label}")
 
 
 class LanderHarnessTests(unittest.TestCase):

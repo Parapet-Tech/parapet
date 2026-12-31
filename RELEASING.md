@@ -34,7 +34,7 @@ verified by the operator.
 | Branch ruleset on `refs/heads/release/v*` | Blocks update, deletion, and non-fast-forward, no bypass actors. A release branch is created once, at the reviewed candidate, and never moves. |
 | Environments `pypi`, `npm`, and `github-release` | Required reviewer is `parapet-worker` with self-review allowed (single-account manual browser confirmation gate), administrators cannot bypass, deployment branch policy limited to `main`. |
 | PyPI Trusted Publisher | Bound to this repository, workflow `py-sdk-publish.yml`, environment `pypi`. No PyPI token exists as a secret anywhere. |
-| npm Trusted Publisher | Bound to `@parapet-tech/parapet`, repository `Parapet-Tech/parapet`, workflow `ts-sdk-publish.yml`, environment `npm`. No npm token exists as a secret anywhere. |
+| npm Trusted Publisher | Bound to `@parapet-tech/parapet`, repository `Parapet-Tech/parapet`, workflow `ts-sdk-publish.yml`, environment `npm`, with direct `npm publish` explicitly allowed (new npm Trusted Publisher entries default to staged publishing only). No npm token exists as a secret anywhere. |
 | `main` protection | Required checks include `hygiene` and `Rust tests passed`; pushes restricted to the publisher account. |
 
 Because a release branch cannot move after creation, a candidate that needs a
