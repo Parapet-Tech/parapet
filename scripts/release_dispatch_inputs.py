@@ -9,6 +9,7 @@ compare the printed values before the dispatch is made by hand.
 
     release_dispatch_inputs.py pretag --tag v1.2.3
     release_dispatch_inputs.py pypi --tag v1.2.3 --build-run-id N --wheels-dir DIR
+    release_dispatch_inputs.py npm --tag v1.2.3
     release_dispatch_inputs.py github-release --tag v1.2.3 --assets-dir DIR
 
 The authorization phrase is printed for the operator to type. It is never
@@ -20,6 +21,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from hashlib import sha256
+import json
 from pathlib import Path
 import re
 import shlex
@@ -85,6 +87,7 @@ class WorkflowSpec:
 WORKFLOWS = {
     "pretag": WorkflowSpec("py-sdk-wheels.yml", "BUILD PRETAG"),
     "pypi": WorkflowSpec("py-sdk-publish.yml", "PUBLISH PYPI"),
+    "npm": WorkflowSpec("ts-sdk-publish.yml", "PUBLISH NPM"),
     "github-release": WorkflowSpec(
         "github-release-publish.yml", "PUBLISH GITHUB RELEASE"
     ),
@@ -392,6 +395,40 @@ def pypi_inputs(
     }
 
 
+def require_npm_source_version(
+    source: SourceReader, commit: str, names: ReleaseNames
+) -> None:
+    try:
+        pkg = json.loads(source.blob(commit, "parapet-ts/package.json").decode())
+        lock = json.loads(source.blob(commit, "parapet-ts/package-lock.json").decode())
+    except (json.JSONDecodeError, UnicodeError) as error:
+        raise DispatchInputError(f"invalid parapet-ts manifest at {commit}: {error}")
+    if pkg.get("name") != "@parapet-tech/parapet" or pkg.get("version") != names.version:
+        raise DispatchInputError(
+            f"parapet-ts/package.json identity at {commit} is not @parapet-tech/parapet@{names.version}"
+        )
+    root_lock = lock.get("packages", {}).get("", {})
+    if lock.get("version") != names.version or root_lock.get("version") != names.version:
+        raise DispatchInputError(
+            f"parapet-ts/package-lock.json version at {commit} is not {names.version!r}"
+        )
+
+
+def npm_inputs(
+    source: SourceReader, remote: RemoteReader, names: ReleaseNames
+) -> dict[str, str]:
+    tagged = tagged_inputs(source, remote, names)
+    require_release_is_control(remote, tagged["commit"], names)
+    require_npm_source_version(source, tagged["commit"], names)
+    return {
+        "tag": names.tag,
+        "expected_commit": tagged["commit"],
+        "expected_tree": tagged["tree"],
+        "expected_archive_sha256": tagged["archive_sha256"],
+        **control_inputs(source, remote, WORKFLOWS["npm"]),
+    }
+
+
 def github_release_inputs(
     source: SourceReader, remote: RemoteReader, names: ReleaseNames, assets_dir: Path
 ) -> dict[str, str]:
@@ -466,6 +503,8 @@ def compute(
         inputs = pypi_inputs(
             source, remote, names, args.build_run_id, args.wheels_dir
         )
+    elif args.workflow == "npm":
+        inputs = npm_inputs(source, remote, names)
     else:
         if args.assets_dir is None:
             raise DispatchInputError("github-release needs --assets-dir")

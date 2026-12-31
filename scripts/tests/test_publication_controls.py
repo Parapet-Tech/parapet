@@ -141,13 +141,14 @@ TAG_RE_LINE = "tag_re='^" + TAG_PATTERN + "$'"
 # Synthetic identity: proves the controls follow the tag, not a remembered release.
 SYNTHETIC_TAG = "v9.8.7"
 SYNTHETIC_VERSION = "9.8.7"
-TOOLCHAIN_VERSION_PINS = {"v1.16.0", "1.99.1", "v4.3.0"}
+TOOLCHAIN_VERSION_PINS = {"v1.16.0", "1.99.1", "v4.3.0", "11.5.1"}
 
 
 class ReleasePublicationControlTests(unittest.TestCase):
     WORKFLOWS = (
         "py-sdk-wheels.yml",
         "py-sdk-publish.yml",
+        "ts-sdk-publish.yml",
         "github-release-publish.yml",
     )
 
@@ -305,7 +306,11 @@ class ReleasePublicationControlTests(unittest.TestCase):
         payload = b"reviewed workflow bytes\n"
         encoded = base64.b64encode(payload).decode()
         expected = hashlib.sha256(payload).hexdigest()
-        for name in ("py-sdk-publish.yml", "github-release-publish.yml"):
+        for name in (
+            "py-sdk-publish.yml",
+            "ts-sdk-publish.yml",
+            "github-release-publish.yml",
+        ):
             with (
                 self.subTest(workflow=name),
                 tempfile.TemporaryDirectory() as temp_dir,
@@ -348,7 +353,11 @@ class ReleasePublicationControlTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_publishers_do_not_use_unavailable_admin_apis(self):
-        for name in ("py-sdk-publish.yml", "github-release-publish.yml"):
+        for name in (
+            "py-sdk-publish.yml",
+            "ts-sdk-publish.yml",
+            "github-release-publish.yml",
+        ):
             with self.subTest(workflow=name):
                 workflow = self.workflow(name)
                 self.assertIn("protected environment before publication", workflow)
@@ -399,7 +408,7 @@ class ReleasePublicationControlTests(unittest.TestCase):
                             0,
                             f"{name}:{line_number}: {result.stderr}",
                         )
-        self.assertEqual(single_quoted, 15)
+        self.assertEqual(single_quoted, 18)
 
     def run_blocks(self, name: str) -> list[tuple[int, str]]:
         workflow = self.workflow(name)
@@ -729,7 +738,7 @@ class ReleasePublicationControlTests(unittest.TestCase):
                     self.assertEqual(result.returncode, expected, result.stderr)
 
     def test_tag_is_validated_before_every_derived_use(self):
-        derived = re.compile(r"release/\$|#v\}|refs/tags/\$pushed_tag|PRETAG \$|RELEASE \$|PYPI \$")
+        derived = re.compile(r"release/\$|#v\}|refs/tags/\$pushed_tag|PRETAG \$|RELEASE \$|PYPI \$|NPM \$")
         guarded = 0
         for name in self.WORKFLOWS:
             for line_number, block in self.run_blocks(name):
@@ -743,7 +752,7 @@ class ReleasePublicationControlTests(unittest.TestCase):
                     self.assertIsNotNone(check)
                     assert check is not None
                     self.assertLess(check.start(), use.start())
-        self.assertEqual(guarded, 8)
+        self.assertEqual(guarded, 11)
 
     def test_inputs_never_interpolate_into_shell(self):
         for name in self.WORKFLOWS:
@@ -766,6 +775,7 @@ class ReleasePublicationControlTests(unittest.TestCase):
     def test_publication_is_serialized_and_bound_to_source_version(self):
         for name, group in (
             ("py-sdk-publish.yml", "publish-pypi"),
+            ("ts-sdk-publish.yml", "publish-npm"),
             ("github-release-publish.yml", "publish-github-release"),
         ):
             with self.subTest(workflow=name):
@@ -791,6 +801,10 @@ class ReleasePublicationControlTests(unittest.TestCase):
             self.workflow("py-sdk-publish.yml"),
         )
         self.assertIn(
+            'test "$NAMED_AUTHORIZATION" = "PUBLISH NPM $TAG"',
+            self.workflow("ts-sdk-publish.yml"),
+        )
+        self.assertIn(
             'test "$NAMED_AUTHORIZATION" = "PUBLISH GITHUB RELEASE $TAG"',
             self.workflow("github-release-publish.yml"),
         )
@@ -801,9 +815,11 @@ class ReleasePublicationControlTests(unittest.TestCase):
 
     def test_publication_workflows_bind_control_actor_and_environments(self):
         pypi = self.workflow("py-sdk-publish.yml")
+        npm = self.workflow("ts-sdk-publish.yml")
         github = self.workflow("github-release-publish.yml")
         for workflow, environment in (
             (pypi, "pypi"),
+            (npm, "npm"),
             (github, "github-release"),
         ):
             self.assertIn("parapet-worker:319884068", workflow)
@@ -825,6 +841,21 @@ class ReleasePublicationControlTests(unittest.TestCase):
         self.assertIn("--non-interactive dist/*.whl", pypi)
         self.assertIn('"https://pypi.org/pypi/parapet/${RELEASE_TAG#v}/json"', pypi)
         self.assertNotIn("contents: write", pypi)
+        self.assertIn("id-token: write", npm)
+        self.assertNotIn("contents: write", npm)
+        self.assertNotIn("registry-url:", npm)
+        self.assertIn("npm ci", npm)
+        self.assertIn("npm run typecheck", npm)
+        self.assertIn("npm test", npm)
+        self.assertIn("npm run build", npm)
+        self.assertIn("npm publish --provenance --access public", npm)
+        self.assertIn(
+            '"https://registry.npmjs.org/%40parapet-tech%2Fparapet/${RELEASE_TAG#v}"',
+            npm,
+        )
+        self.assertIn("ACTIONS_ID_TOKEN_REQUEST_TOKEN", npm)
+        self.assertIn("NPM_TOKEN", npm)
+        self.assertIn("NODE_AUTH_TOKEN", npm)
         self.assertIn("contents: write", github)
         self.assertIn("--draft=false --latest --verify-tag", github)
         self.assertIn("release_text_sha256", github)
@@ -1169,7 +1200,11 @@ class ReleaseProvenanceControlTests(unittest.TestCase):
         return (self.WORKFLOWS / name).read_text()
 
     def test_publishers_require_the_release_commit_to_be_the_control_commit(self):
-        for name in ("py-sdk-publish.yml", "github-release-publish.yml"):
+        for name in (
+            "py-sdk-publish.yml",
+            "ts-sdk-publish.yml",
+            "github-release-publish.yml",
+        ):
             with self.subTest(workflow=name):
                 workflow = self.text(name)
                 identity, publish = workflow.split("\n  publish:\n", 1)

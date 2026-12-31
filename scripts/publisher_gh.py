@@ -109,7 +109,12 @@ SELECTOR_PREFIXES = ("PYTHON", "GH_", "GITHUB_", "GIT_", "LD_", "DYLD_", "SSH_",
 INERT_PAGER = "cat"
 INERT_EDITOR = "false"
 RELEASE_WORKFLOWS = frozenset(
-    {"py-sdk-wheels.yml", "py-sdk-publish.yml", "github-release-publish.yml"}
+    {
+        "py-sdk-wheels.yml",
+        "py-sdk-publish.yml",
+        "ts-sdk-publish.yml",
+        "github-release-publish.yml",
+    }
 )
 API_ENDPOINT_RE = re.compile(r"[A-Za-z0-9_.\-/]+(?:\?[A-Za-z0-9_.\-=&%+,:]*)?")
 # The only endpoints outside this repository: who the active keyring login is.

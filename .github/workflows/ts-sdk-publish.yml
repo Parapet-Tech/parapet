@@ -1,0 +1,244 @@
+name: Publish TypeScript SDK to npm
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Exact existing release tag vX.Y.Z
+        required: true
+        type: string
+      expected_commit:
+        description: Reviewed release commit
+        required: true
+        type: string
+      expected_tree:
+        description: Reviewed release tree
+        required: true
+        type: string
+      expected_archive_sha256:
+        description: Reviewed canonical source archive SHA-256
+        required: true
+        type: string
+      control_commit:
+        description: Independently reviewed main control commit
+        required: true
+        type: string
+      control_tree:
+        description: Independently reviewed main control tree
+        required: true
+        type: string
+      workflow_id:
+        description: Independently reviewed workflow numeric ID
+        required: true
+        type: string
+      workflow_sha256:
+        description: Independently reviewed workflow blob SHA-256
+        required: true
+        type: string
+      authorization:
+        description: Type exactly PUBLISH NPM and the tag
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: publish-npm
+  cancel-in-progress: false
+
+jobs:
+  identity:
+    name: Bind reviewed control and deployment identity
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.control_commit }}
+          fetch-depth: 0
+
+      - name: Independently reproducible control checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONTROL_COMMIT: ${{ inputs.control_commit }}
+          CONTROL_TREE: ${{ inputs.control_tree }}
+          EXPECTED_WORKFLOW_ID: ${{ inputs.workflow_id }}
+          EXPECTED_WORKFLOW_SHA256: ${{ inputs.workflow_sha256 }}
+          RELEASE_COMMIT: ${{ inputs.expected_commit }}
+          NAMED_AUTHORIZATION: ${{ inputs.authorization }}
+          TAG: ${{ inputs.tag }}
+          SENDER_LOGIN: ${{ github.event.sender.login }}
+          SENDER_ID: ${{ github.event.sender.id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/main"
+          test "$GITHUB_SHA" = "$CONTROL_COMMIT"
+          test "$GITHUB_WORKFLOW_SHA" = "$CONTROL_COMMIT"
+          test "$GITHUB_RUN_ATTEMPT" = "1"
+          test "$GITHUB_ACTOR" = "parapet-worker"
+          test "$GITHUB_ACTOR_ID" = "319884068"
+          test "$GITHUB_TRIGGERING_ACTOR" = "parapet-worker"
+          test "$SENDER_LOGIN" = "parapet-worker"
+          test "$SENDER_ID" = "319884068"
+          tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          [[ "$TAG" =~ $tag_re ]]
+          test "$NAMED_AUTHORIZATION" = "PUBLISH NPM $TAG"
+          [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$CONTROL_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$CONTROL_TREE" =~ ^[0-9a-f]{40}$ ]]
+          # The released source is the protected main commit itself, so it
+          # passed main's review and required checks. A release branch or tag
+          # at any other commit cannot be published.
+          test "$RELEASE_COMMIT" = "$CONTROL_COMMIT"
+          test "$(git rev-parse HEAD)" = "$CONTROL_COMMIT"
+          test "$(git rev-parse HEAD^{tree})" = "$CONTROL_TREE"
+          test -z "$(git status --porcelain)"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$CONTROL_COMMIT"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/release/$TAG" --jq .object.sha)" = "$RELEASE_COMMIT"
+          test "$(gh api users/parapet-worker --jq '.login+":"+(.id|tostring)+":"+.type')" = "parapet-worker:319884068:User"
+          workflow_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ts-sdk-publish.yml")
+          test "$(jq -r .id <<<"$workflow_json")" = "$EXPECTED_WORKFLOW_ID"
+          test "$(jq -r .path <<<"$workflow_json")" = ".github/workflows/ts-sdk-publish.yml"
+          test "$(sha256sum .github/workflows/ts-sdk-publish.yml | awk '{print $1}')" = "$EXPECTED_WORKFLOW_SHA256"
+          run_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")
+          test "$(jq -r .id <<<"$run_json")" = "$GITHUB_RUN_ID"
+          test "$(jq -r .workflow_id <<<"$run_json")" = "$EXPECTED_WORKFLOW_ID"
+          test "$(jq -r .path <<<"$run_json")" = ".github/workflows/ts-sdk-publish.yml"
+          test "$(jq -r .event <<<"$run_json")" = "workflow_dispatch"
+          test "$(jq -r .head_branch <<<"$run_json")" = "main"
+          test "$(jq -r .head_sha <<<"$run_json")" = "$CONTROL_COMMIT"
+          test "$(jq -r .run_attempt <<<"$run_json")" = "1"
+          test "$(jq -r '.actor.login+":"+(.actor.id|tostring)' <<<"$run_json")" = "parapet-worker:319884068"
+          test "$(jq -r '.triggering_actor.login+":"+(.triggering_actor.id|tostring)' <<<"$run_json")" = "parapet-worker:319884068"
+          # GitHub enforces the protected environment before publication.
+          # Repository and environment administration endpoints are intentionally
+          # unavailable to this restricted workflow token and are enforced externally.
+          {
+            echo "release_tag=$TAG release_commit=$RELEASE_COMMIT"
+            echo "control_commit=$CONTROL_COMMIT"
+            echo "control_tree=$CONTROL_TREE"
+            echo "workflow_id=$EXPECTED_WORKFLOW_ID"
+            echo "workflow_sha256=$EXPECTED_WORKFLOW_SHA256"
+            echo "run_id=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+            echo "actor=parapet-worker:319884068 reviewer=protected-environment"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Build and publish reviewed TypeScript package
+    needs: identity
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    environment:
+      name: npm
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.tag }}
+      EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+      EXPECTED_TREE: ${{ inputs.expected_tree }}
+      EXPECTED_ARCHIVE_SHA256: ${{ inputs.expected_archive_sha256 }}
+      CONTROL_COMMIT: ${{ inputs.control_commit }}
+      EXPECTED_WORKFLOW_SHA256: ${{ inputs.workflow_sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+
+      - name: Re-read immutable bindings after approval
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          [[ "$RELEASE_TAG" =~ $tag_re ]]
+          test "$GITHUB_RUN_ATTEMPT" = "1"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$CONTROL_COMMIT"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/release/$RELEASE_TAG" --jq .object.sha)" = "$EXPECTED_COMMIT"
+          test "$EXPECTED_COMMIT" = "$CONTROL_COMMIT"
+          test "$(sha256sum <(gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows/ts-sdk-publish.yml?ref=$CONTROL_COMMIT" --jq .content | tr -d '\n' | base64 --decode) | awk '{print $1}')" = "$EXPECTED_WORKFLOW_SHA256"
+          test "$(git cat-file -t "refs/tags/$RELEASE_TAG")" = "tag"
+          test "$(git rev-parse "refs/tags/$RELEASE_TAG^{}")" = "$EXPECTED_COMMIT"
+          test "$(git rev-parse "$EXPECTED_COMMIT^{tree}")" = "$EXPECTED_TREE"
+          test "$(git archive --format=tar "$EXPECTED_COMMIT" | sha256sum | awk '{print $1}')" = "$EXPECTED_ARCHIVE_SHA256"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          test -z "$(git status --porcelain)"
+          test "$(python3 -c 'import tomllib; print(tomllib.load(open("parapet-py/pyproject.toml","rb"))["project"]["version"])')" = "${RELEASE_TAG#v}"
+          python3 - <<'PY'
+          import json, os
+          expected = os.environ["RELEASE_TAG"][1:]
+          pkg = json.load(open("parapet-ts/package.json", encoding="utf-8"))
+          lock = json.load(open("parapet-ts/package-lock.json", encoding="utf-8"))
+          if pkg.get("name") != "@parapet-tech/parapet" or pkg.get("version") != expected:
+              raise SystemExit("parapet-ts/package.json identity mismatch")
+          root_lock = lock.get("packages", {}).get("", {})
+          if lock.get("version") != expected or root_lock.get("version") != expected:
+              raise SystemExit("parapet-ts/package-lock.json version mismatch")
+          PY
+
+      - name: Set up Node.js 24 (npm OIDC Trusted Publishing)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: parapet-ts/package-lock.json
+
+      - name: Verify npm CLI supports Trusted Publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm_version=$(npm --version)
+          NPM_VERSION="$npm_version" python3 - <<'PY'
+          import os, re
+          raw = os.environ["NPM_VERSION"].strip()
+          match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:[-+].*)?", raw)
+          if match is None:
+              raise SystemExit(f"unrecognized npm version: {raw!r}")
+          parsed = tuple(int(part) for part in match.groups())
+          if parsed < (11, 5, 1):
+              raise SystemExit(f"npm >= 11.5.1 is required for OIDC Trusted Publishing, got {raw}")
+          PY
+
+      - name: Install, verify, and build reviewed package
+        working-directory: parapet-ts
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build
+          npm pack --dry-run
+
+      - name: Stop if npm already has this version
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          [[ "$RELEASE_TAG" =~ $tag_re ]]
+          code=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "https://registry.npmjs.org/%40parapet-tech%2Fparapet/${RELEASE_TAG#v}")
+          test "$code" = "404"
+
+      - name: Require Trusted Publishing only
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"
+          test -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}"
+          test -z "${NPM_TOKEN:-}"
+          test -z "${NODE_AUTH_TOKEN:-}"
+          test -z "${NPM_CONFIG__AUTHTOKEN:-}"
+          test -z "${NPM_CONFIG_USERCONFIG:-}"
+          test ! -e "$HOME/.npmrc"
+          test ! -e "parapet-ts/.npmrc"
+
+      - name: Publish reviewed package once
+        working-directory: parapet-ts
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm publish --provenance --access public

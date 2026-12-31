@@ -6,20 +6,21 @@ release: everything version-specific is derived from the tag.
 A release publishes, from one reviewed commit:
 
 - five platform wheels of the `parapet` Python package to PyPI;
+- the `@parapet-tech/parapet` TypeScript SDK package to npm (via OIDC Trusted
+  Publishing);
 - a GitHub release carrying the same five wheels, the macOS arm64 evaluator
   archive, a release evidence archive, and a detached
   `parapet-vX.Y.Z-RELEASE_SHA256SUMS` manifest.
-
-The TypeScript SDK is not published by this procedure.
 
 ## Roles
 
 - **Publisher account** (`parapet-worker`): the single operator account for
   this repository. It pushes, tags, creates the draft release, dispatches
   workflows through `scripts/publisher_gh.sh`, and approves each publish job
-  manually in the browser on the `pypi` and `github-release` environments after
-  comparing the run's inputs with the review record. The workflows refuse any
-  other actor, and `scripts/publisher_gh.sh` blocks programmatic approvals.
+  manually in the browser on the `pypi`, `npm`, and `github-release`
+  environments after comparing the run's inputs with the review record. The
+  workflows refuse any other actor, and `scripts/publisher_gh.sh` blocks
+  programmatic approvals.
 
 ## One-time repository settings
 
@@ -31,8 +32,9 @@ verified by the operator.
 |---------|----------------|
 | Tag ruleset on `refs/tags/v*` | Blocks update and deletion, no bypass actors. A release tag never moves once pushed. |
 | Branch ruleset on `refs/heads/release/v*` | Blocks update, deletion, and non-fast-forward, no bypass actors. A release branch is created once, at the reviewed candidate, and never moves. |
-| Environments `pypi` and `github-release` | Required reviewer is `parapet-worker` with self-review allowed (single-account manual browser confirmation gate), administrators cannot bypass, deployment branch policy limited to `main`. |
+| Environments `pypi`, `npm`, and `github-release` | Required reviewer is `parapet-worker` with self-review allowed (single-account manual browser confirmation gate), administrators cannot bypass, deployment branch policy limited to `main`. |
 | PyPI Trusted Publisher | Bound to this repository, workflow `py-sdk-publish.yml`, environment `pypi`. No PyPI token exists as a secret anywhere. |
+| npm Trusted Publisher | Bound to `@parapet-tech/parapet`, repository `Parapet-Tech/parapet`, workflow `ts-sdk-publish.yml`, environment `npm`. No npm token exists as a secret anywhere. |
 | `main` protection | Required checks include `hygiene` and `Rust tests passed`; pushes restricted to the publisher account. |
 
 Because a release branch cannot move after creation, a candidate that needs a
@@ -188,8 +190,16 @@ python3 scripts/release_dispatch_inputs.py pypi --tag "$TAG" \
   --build-run-id <tag run ID> --wheels-dir <the five wheels>
 ```
 
-Download the draft's assets into an empty directory and compute the second
-dispatch from what the draft actually holds:
+To publish `@parapet-tech/parapet` to npm from the same reviewed commit (also
+using OIDC Trusted Publishing via Node 24 / npm >= 11.5.1, with no stored
+token):
+
+```sh
+python3 scripts/release_dispatch_inputs.py npm --tag "$TAG"
+```
+
+Download the draft's assets into an empty directory and compute the GitHub
+release dispatch from what the draft actually holds:
 
 ```sh
 python3 scripts/release_dispatch_inputs.py github-release --tag "$TAG" \
@@ -230,7 +240,7 @@ listed under "Version identity", and land it.
 | PyPI before GitHub | The GitHub publisher requires the exact five reviewed wheels, by SHA-256, to be live on PyPI |
 | Control | `main` head, its tree, the workflow's numeric ID, and the SHA-256 of the workflow file at that commit, re-read after approval |
 | Actor | Publisher login and numeric ID as actor, triggering actor, and sender |
-| Intent | The typed phrase `BUILD PRETAG`, `PUBLISH PYPI`, or `PUBLISH GITHUB RELEASE` followed by the tag |
+| Intent | The typed phrase `BUILD PRETAG`, `PUBLISH PYPI`, `PUBLISH NPM`, or `PUBLISH GITHUB RELEASE` followed by the tag |
 | Attempt | Run attempt 1 only, for the publisher and for the wheel run it consumes |
 | Wheels | Exactly five wheels of this version, one per platform class; SHA-256 over the sorted digest list |
 | Release assets | Exact asset set; manifest bytes; every payload digest; draft name and body; assets unchanged across publication |

@@ -37,14 +37,28 @@ OTHER_MAIN = "a" * 40
 ARCHIVE = b"canonical archive bytes"
 WORKFLOW_BYTES = b"reviewed workflow bytes\n"
 PYPROJECT = b'[project]\nname = "parapet"\nversion = "9.8.7"\n'
+TS_PACKAGE = b'{"name": "@parapet-tech/parapet", "version": "9.8.7"}\n'
+TS_LOCK = (
+    b'{"name": "@parapet-tech/parapet", "version": "9.8.7", '
+    b'"packages": {"": {"name": "@parapet-tech/parapet", "version": "9.8.7"}}}\n'
+)
 
 
 class FakeSource:
     """In-memory repository: an annotated tag on the release head, plus main."""
 
-    def __init__(self, *, tag_type: str = "tag", pyproject: bytes = PYPROJECT):
+    def __init__(
+        self,
+        *,
+        tag_type: str = "tag",
+        pyproject: bytes = PYPROJECT,
+        ts_package: bytes = TS_PACKAGE,
+        ts_lock: bytes = TS_LOCK,
+    ):
         self.tag_type = tag_type
         self.pyproject = pyproject
+        self.ts_package = ts_package
+        self.ts_lock = ts_lock
         self.refs = {
             f"refs/tags/{TAG}": TAG_OBJECT,
             f"refs/tags/{TAG}^{{}}": COMMIT,
@@ -69,6 +83,10 @@ class FakeSource:
     def blob(self, commit: str, path: str) -> bytes:
         if path == "parapet-py/pyproject.toml":
             return self.pyproject
+        if path == "parapet-ts/package.json":
+            return self.ts_package
+        if path == "parapet-ts/package-lock.json":
+            return self.ts_lock
         return WORKFLOW_BYTES + path.encode()
 
 
@@ -85,8 +103,12 @@ class FakeRemote:
         return self.refs[ref]
 
     def workflow_id(self, filename: str) -> str:
-        return {"py-sdk-wheels.yml": "11", "py-sdk-publish.yml": "22",
-                "github-release-publish.yml": "33"}[filename]
+        return {
+            "py-sdk-wheels.yml": "11",
+            "py-sdk-publish.yml": "22",
+            "ts-sdk-publish.yml": "23",
+            "github-release-publish.yml": "33",
+        }[filename]
 
     def release_text_sha256(self, tag: str) -> str:
         return hashlib.sha256(f"text {tag}".encode()).hexdigest()
@@ -176,9 +198,9 @@ class ReleaseNamesTests(unittest.TestCase):
         self.assertEqual(len(NAMES.release_payloads), 7)
         self.assertEqual(
             [NAMES.authorization(dispatch.WORKFLOWS[kind])
-             for kind in ("pretag", "pypi", "github-release")],
+             for kind in ("pretag", "pypi", "npm", "github-release")],
             ["BUILD PRETAG v9.8.7", "PUBLISH PYPI v9.8.7",
-             "PUBLISH GITHUB RELEASE v9.8.7"],
+             "PUBLISH NPM v9.8.7", "PUBLISH GITHUB RELEASE v9.8.7"],
         )
 
     def test_malformed_tags_are_refused(self):
@@ -189,7 +211,12 @@ class ReleaseNamesTests(unittest.TestCase):
                     dispatch.ReleaseNames.for_tag(tag)
 
     def test_authorization_phrases_match_what_the_workflows_test(self):
-        variables = {"pretag": "$RELEASE_TAG", "pypi": "$TAG", "github-release": "$TAG"}
+        variables = {
+            "pretag": "$RELEASE_TAG",
+            "pypi": "$TAG",
+            "npm": "$TAG",
+            "github-release": "$TAG",
+        }
         for kind, spec in dispatch.WORKFLOWS.items():
             with self.subTest(workflow=kind):
                 self.assertIn(
@@ -212,6 +239,7 @@ class InputComputationTests(unittest.TestCase):
             "pypi": dispatch.pypi_inputs(
                 FakeSource(), FakeRemote(), NAMES, "4242", self.base / "wheels"
             ),
+            "npm": dispatch.npm_inputs(FakeSource(), FakeRemote(), NAMES),
             "github-release": dispatch.github_release_inputs(
                 FakeSource(), FakeRemote(), NAMES, self.base / "assets"
             ),
@@ -235,6 +263,9 @@ class InputComputationTests(unittest.TestCase):
             ),
             "pypi": lambda: dispatch.pypi_inputs(
                 FakeSource(), FakeRemote(**moved), NAMES, "4242", self.base / "wheels"
+            ),
+            "npm": lambda: dispatch.npm_inputs(
+                FakeSource(), FakeRemote(**moved), NAMES
             ),
             "github-release": lambda: dispatch.github_release_inputs(
                 FakeSource(), FakeRemote(**moved), NAMES, self.base / "assets"
@@ -267,6 +298,52 @@ class InputComputationTests(unittest.TestCase):
                 WORKFLOW_BYTES + b".github/workflows/py-sdk-publish.yml"
             ).hexdigest(),
         )
+
+    def test_npm_inputs_verify_ts_manifests_and_launcher_accepts_command(self):
+        inputs = dispatch.npm_inputs(FakeSource(), FakeRemote(), NAMES)
+        self.assertEqual(inputs["tag"], TAG)
+        self.assertEqual(inputs["expected_commit"], COMMIT)
+        self.assertEqual(inputs["workflow_id"], "23")
+        self.assertEqual(
+            inputs["workflow_sha256"],
+            hashlib.sha256(
+                WORKFLOW_BYTES + b".github/workflows/ts-sdk-publish.yml"
+            ).hexdigest(),
+        )
+
+        report = dispatch.render_report(
+            "Parapet-Tech/parapet", dispatch.WORKFLOWS["npm"], NAMES, inputs
+        )
+        command = report.strip().splitlines()[-1]
+        self.assertNotIn("PUBLISH NPM", command)
+        launcher_spec = importlib.util.spec_from_file_location(
+            "publisher_gh_for_npm_dispatch", ROOT / "scripts" / "publisher_gh.py"
+        )
+        assert launcher_spec is not None and launcher_spec.loader is not None
+        launcher = importlib.util.module_from_spec(launcher_spec)
+        sys.modules[launcher_spec.name] = launcher
+        launcher_spec.loader.exec_module(launcher)
+        self.assertIsNone(launcher.command_problem(shlex.split(command)[1:]))
+
+        bad_sources = {
+            "wrong package name": FakeSource(
+                ts_package=b'{"name": "parapet", "version": "9.8.7"}\n'
+            ),
+            "wrong package version": FakeSource(
+                ts_package=b'{"name": "@parapet-tech/parapet", "version": "9.8.6"}\n'
+            ),
+            "wrong lockfile root version": FakeSource(
+                ts_lock=b'{"name": "@parapet-tech/parapet", "version": "9.8.6", "packages": {"": {"version": "9.8.7"}}}\n'
+            ),
+            "wrong lockfile packages root version": FakeSource(
+                ts_lock=b'{"name": "@parapet-tech/parapet", "version": "9.8.7", "packages": {"": {"version": "9.8.6"}}}\n'
+            ),
+            "malformed json": FakeSource(ts_package=b"{not json"),
+        }
+        for label, source in bad_sources.items():
+            with self.subTest(case=label):
+                with self.assertRaises(dispatch.DispatchInputError):
+                    dispatch.npm_inputs(source, FakeRemote(), NAMES)
 
     def test_refuses_when_a_binding_does_not_hold(self):
         cases = {
@@ -449,7 +526,11 @@ class CommandBoundaryTests(unittest.TestCase):
         )
         self.assertEqual(source.resolve("HEAD"), COMMIT)
         self.assertEqual(source.object_type("refs/tags/v9.8.7"), "tag")
-        for filename in ("py-sdk-publish.yml", "github-release-publish.yml"):
+        for filename in (
+            "py-sdk-publish.yml",
+            "ts-sdk-publish.yml",
+            "github-release-publish.yml",
+        ):
             self.assertIn(
                 'git archive --format=tar "$EXPECTED_COMMIT" | sha256sum',
                 workflow_text(filename),
